@@ -14,10 +14,10 @@ CORE (COnditional REtrieval) ベンチマーク (SteerViT 論文 arXiv:2604.0232
   SteerViT     : オリジナルモデル          (24×24 grid, 336px) [--no-steervit で省略可]
 
 使用例:
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth --split val
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth --no-steervit
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth --max-samples 500
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth --split val
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth --no-steervit
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth --max-samples 500
 """
 
 from __future__ import annotations
@@ -823,9 +823,12 @@ def main():
     # ── stdout → ファイル + 画面 (Tee) ───────────────────────────────────
     log_path = args.log
     if log_path is None:
+        # デフォルトはチェックポイントと同じ実験ディレクトリの logs/ 以下
         stem     = Path(args.ckpt).stem
         ts       = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_path = f"test_log_{stem}_{ts}.json"
+        log_dir  = Path(args.ckpt).parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = str(log_dir / f"test_log_{stem}_{args.dataset}_{ts}.json")
     txt_log_path = str(Path(log_path).with_suffix(".log"))
     tee = _Tee(txt_log_path)
 

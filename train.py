@@ -9,7 +9,8 @@ train.py - TinySteerViT 学習スクリプト
   Vision backbone / テキストエンコーダは凍結。
 
 出力 (--out ディレクトリ):
-  train.log         : タイムスタンプ付き学習ログ
+  logs/train.log    : タイムスタンプ付き学習ログ
+  epochs/epoch_XXX.pth : 毎エポックのチェックポイント
   history.json      : エポックごとの loss 記録
   best_model.pth    : val_loss 最良チェックポイント
   vis/epoch_NNN.png : heatmap 可視化 (--vis-every で制御)
@@ -17,7 +18,7 @@ train.py - TinySteerViT 学習スクリプト
 使用例:
   python train.py --dataset refcoco
   python train.py --dataset all --vision-encoder dinov3_vits --text-encoder minilm-l6 \\
-                  --teacher bbox --out ./ckpts_dinov3_minilm
+                  --teacher bbox --out ./result/ckpts_dinov3_minilm
 
 --vis-samples JSON フォーマット:
   [{"img_path": "/path/img.jpg", "text": "person on the left"}, ...]
@@ -27,6 +28,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -69,7 +73,8 @@ def setup_logger(out_dir: Path) -> logging.Logger:
     fmt = logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
-    fh = logging.FileHandler(out_dir / "train.log", mode="a", encoding="utf-8")
+    (out_dir / "logs").mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(out_dir / "logs" / "train.log", mode="a", encoding="utf-8")
     fh.setFormatter(fmt)
     logger.addHandler(sh)
     logger.addHandler(fh)
@@ -232,6 +237,16 @@ def parse_args():
     p.add_argument("--coco-root",     type=str, default="/data2/kato/dataset/coco")
     p.add_argument("--vg-root",       type=str, default="/data2/kato/dataset/vg")
     p.add_argument("--gqa-root",      type=str, default="/data2/kato/dataset/GQA")
+    p.add_argument("--dam-root",      type=str, default="/data2/kato/dataset/dam")
+    p.add_argument("--mapillary-root", type=str, default="/data2/kato/dataset/mapillary")
+    p.add_argument("--img-cache",     type=str, default=None,
+                   help="tools/build_img_cache.py で作った縮小画像キャッシュ (I/O 律速対策)")
+    p.add_argument("--vg-per-epoch",  type=int, default=None,
+                   help="VG を 1 epoch あたりこの件数だけランダムに使う (毎 epoch 選び直し)")
+    p.add_argument("--augment",       action="store_true", default=False,
+                   help="学習時に bbox を含むランダムクロップ + 明るさ/コントラストのジッタ")
+    p.add_argument("--warmup-epochs", type=float, default=0.0,
+                   help=">0 で線形 warmup (この epoch 数) → cosine を step 単位で行う。0 は従来の epoch 単位 cosine")
     p.add_argument("--steervit-ckpt", type=str, default=STEERVIT_CKPT)
     # ── Model / teacher ────────────────────────────────────────────────────
     p.add_argument("--teacher",  type=str,   default="steervit",
@@ -243,18 +258,20 @@ def parse_args():
                    choices=list(VISION_ENCODERS))
     # ── Data ───────────────────────────────────────────────────────────────
     p.add_argument("--dataset",   type=str, default="refcoco",
-                   choices=["refcoco", "refcoco+", "refcocog", "vg", "gqa", "coco", "all"])
+                   choices=["refcoco", "refcoco+", "refcocog", "vg", "gqa", "lvis", "mapillary", "coco", "all", "steervit"])
     p.add_argument("--max-train", type=int, default=None)
     p.add_argument("--max-val",   type=int, default=None)
     # ── Training ───────────────────────────────────────────────────────────
     p.add_argument("--epochs",       type=int,   default=50)
     p.add_argument("--batch-size",     type=int,   default=64)
+    p.add_argument("--grad-accum",    type=int,   default=1,
+                   help="勾配累積回数。実効バッチ = batch-size x grad-accum")
     p.add_argument("--val-batch-size", type=int,   default=16,
                    help="val loader batch size (teacher runs live; smaller avoids OOM)")
     p.add_argument("--lr",           type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--num-workers",  type=int,   default=4)
-    p.add_argument("--out",          type=str,   default="./ckpts")
+    p.add_argument("--out",          type=str,   default="./result/ckpts")
     p.add_argument("--resume",       type=str,   default=None)
     p.add_argument("--amp",          action="store_true", default=True)
     p.add_argument("--seed",         type=int,   default=42)
@@ -279,7 +296,8 @@ def parse_args():
 # ─── Epoch ────────────────────────────────────────────────────────────────────
 
 def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
-              use_cache=False, print_every=50, amp_dtype=torch.float32):
+              use_cache=False, print_every=50, amp_dtype=torch.float32, grad_accum=1,
+              step_scheduler=None):
     sv.train(train)
     total_loss   = 0.0
     n_batches    = 0
@@ -290,6 +308,9 @@ def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
     phase        = "train" if train else "val"
     amp_enabled  = amp_dtype != torch.float32
     t0           = time.time()
+    n_micro      = 0
+    if train:
+        optimizer.zero_grad(set_to_none=True)
 
     for batch in loader:
         if use_cache and train:
@@ -311,17 +332,25 @@ def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
                 optimizer.zero_grad(set_to_none=True)
             continue
         if train:
-            optimizer.zero_grad(set_to_none=True)
+            # grad_accum > 1: grad_accum 個のマイクロバッチで勾配を累積してから 1 step
+            n_micro += 1
+            loss_b = loss / grad_accum
             if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-                scaler.step(optimizer)
-                scaler.update()
+                scaler.scale(loss_b).backward()
             else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-                optimizer.step()
+                loss_b.backward()
+            if n_micro % grad_accum == 0:
+                if scaler is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                    optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                if step_scheduler is not None:
+                    step_scheduler.step()   # warmup 使用時は optimizer step ごとに lr 更新
         total_loss += loss.item()
         n_batches  += 1
         if n_batches % print_every == 0 or n_batches == n_total:
@@ -393,6 +422,15 @@ def main():
         )
 
     # ── Data loaders ──────────────────────────────────────────────────────
+    if args.img_cache:
+        import json as _json
+        from dataset import set_image_cache
+        with open(Path(args.img_cache) / "meta.json") as f:
+            cache_size = _json.load(f)["size"]
+        if cache_size != sv.img_size:
+            raise ValueError(f"--img-cache のサイズ ({cache_size}) がモデル入力 ({sv.img_size}) と異なる")
+        set_image_cache(args.img_cache)
+        logger.info(f"画像キャッシュ使用: {args.img_cache} ({cache_size}px)")
     logger.info(f"データローダー作成中... (dataset={args.dataset})")
     train_loader, val_loader = build_loaders(
         dataset        = args.dataset,
@@ -403,11 +441,40 @@ def main():
         coco_root      = args.coco_root,
         vg_root        = args.vg_root,
         gqa_root       = args.gqa_root,
+        dam_root       = args.dam_root,
+        mapillary_root = args.mapillary_root,
         max_train      = args.max_train,
         max_val        = args.max_val,
         seed           = args.seed,
         with_index     = use_cache,
+        index_mode     = teacher_cache.meta.get("index_mode", "concat") if use_cache else "concat",
+        vg_per_epoch   = args.vg_per_epoch,
+        augment        = args.augment,
     )
+    if use_cache and teacher_cache.meta.get("index_mode") == "rows":
+        n_rows = train_loader.dataset.index.n_rows
+        meta   = teacher_cache.meta
+        if n_rows != meta["n_samples"] or meta.get("dataset") != args.dataset:
+            raise ValueError(f"teacher cache が学習データと一致しない: cache n={meta['n_samples']} "
+                             f"dataset={meta.get('dataset')} / 学習 n={n_rows} dataset={args.dataset}")
+        logger.info(f"  teacher cache 行数一致: {n_rows:,} (文単位)")
+    if args.vg_per_epoch or args.augment:
+        logger.info(f"VG 上限/epoch: {args.vg_per_epoch}  augment: {args.augment}  "
+                    f"→ train {len(train_loader.sampler):,} サンプル/epoch")
+
+    # データセット別の val ローダー (ConcatDataset を分解。順序は build_loaders と同じ)
+    from torch.utils.data import ConcatDataset, DataLoader
+    from dataset import DATASET_PRESETS
+    if isinstance(val_loader.dataset, ConcatDataset):
+        val_names = DATASET_PRESETS[args.dataset]
+        val_loaders = [
+            (n, DataLoader(d, batch_size=val_loader.batch_size, shuffle=False,
+                           num_workers=args.num_workers, pin_memory=True,
+                           collate_fn=val_loader.collate_fn))
+            for n, d in zip(val_names, val_loader.dataset.datasets)
+        ]
+    else:
+        val_loaders = [(args.dataset, val_loader)]
 
     # ── Loss ──────────────────────────────────────────────────────────────
     attn_weight = args.attn_weight if args.attn_distil else 0.0
@@ -425,19 +492,37 @@ def main():
         teacher_cache=teacher_cache,
     ).to(DEVICE)
 
+    resume_ckpt = None
     if args.resume:
-        ckpt  = torch.load(args.resume, map_location=DEVICE)
+        resume_ckpt = torch.load(args.resume, map_location=DEVICE, weights_only=False)
         sv_sd = sv.state_dict()
-        sv_sd.update(ckpt["sv_state"])
+        sv_sd.update(resume_ckpt["sv_state"])
         sv.load_state_dict(sv_sd)
-        logger.info(f"  -> {args.resume} から再開 (val_loss={ckpt['val_loss']:.4f})")
+        logger.info(f"  -> {args.resume} から再開 (epoch={resume_ckpt.get('epoch')}  "
+                    f"val_loss={resume_ckpt['val_loss']:.4f})")
 
     # ── Optimizer & Scheduler ─────────────────────────────────────────────
     trainable = [p for p in sv.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=args.epochs, eta_min=args.lr * 0.01
-    )
+    steps_per_epoch = len(train_loader) // args.grad_accum
+    per_step_sched  = args.warmup_epochs > 0
+    if per_step_sched:
+        # 線形 warmup → cosine (eta_min = lr * 0.01)。optimizer step 単位で更新
+        warm_steps  = max(1, int(round(args.warmup_epochs * steps_per_epoch)))
+        total_steps = args.epochs * steps_per_epoch
+        eta = 0.01
+        def _lr_lambda(s: int) -> float:
+            if s < warm_steps:
+                return (s + 1) / warm_steps
+            t = min(1.0, (s - warm_steps) / max(1, total_steps - warm_steps))
+            return eta + (1 - eta) * 0.5 * (1 + math.cos(math.pi * t))
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+        logger.info(f"LR: 線形 warmup {args.warmup_epochs} epoch ({warm_steps:,} step) → cosine  "
+                    f"(total {total_steps:,} step)")
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=args.epochs, eta_min=args.lr * 0.01
+        )
     # AMP dtype selection: prefer bfloat16 (fp32-range, no loss scaling needed)
     # fp16 overflows on DINOv3/larger models due to larger activation magnitudes
     if args.amp and DEVICE == "cuda":
@@ -474,17 +559,55 @@ def main():
     # ── 学習ループ ────────────────────────────────────────────────────────
     history       = []
     best_val_loss = float("inf")
+    start_epoch   = 1
 
-    for epoch in range(1, args.epochs + 1):
+    if resume_ckpt is not None:
+        start_epoch = resume_ckpt.get("epoch", 0) + 1
+        if "optimizer" in resume_ckpt:
+            optimizer.load_state_dict(resume_ckpt["optimizer"])
+            scheduler.load_state_dict(resume_ckpt["scheduler"])
+            if scaler is not None and resume_ckpt.get("scaler") is not None:
+                scaler.load_state_dict(resume_ckpt["scaler"])
+            logger.info("  -> optimizer / scheduler の状態を復元")
+        else:
+            # 旧形式 (重みのみ) のチェックポイント: scheduler は epoch 数だけ進めて lr を合わせる。
+            # AdamW のモーメントは失われるので最初の数 iter はやや不安定になり得る。
+            for _ in range((start_epoch - 1) * (steps_per_epoch if per_step_sched else 1)):
+                scheduler.step()
+            logger.warning("  -> optimizer 状態なし (旧形式)。scheduler のみ epoch に合わせて進めます")
+        # history / best_val_loss は out_dir の history.json から引き継ぐ
+        hist_path = out_dir / "history.json"
+        if hist_path.exists():
+            with open(hist_path, encoding="utf-8") as f:
+                history = [h for h in json.load(f) if h.get("epoch", 0) < start_epoch]
+        if "best_val_loss" in resume_ckpt:
+            best_val_loss = resume_ckpt["best_val_loss"]
+        elif history:
+            best_val_loss = min(h["val_loss"] for h in history)
+        logger.info(f"  -> epoch {start_epoch} から再開  lr={optimizer.param_groups[0]['lr']:.2e}  "
+                    f"best_val_loss={best_val_loss:.4f}")
+        del resume_ckpt
+        if hasattr(train_loader.sampler, "epoch"):
+            train_loader.sampler.epoch = start_epoch - 1   # VG サブセットの選び方を続きから
+
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
 
         train_loss = run_epoch(sv, heatmap_crit, train_loader, optimizer, scaler, DEVICE,
-                               train=True, use_cache=use_cache, amp_dtype=amp_dtype)
-        scheduler.step()
+                               train=True, use_cache=use_cache, amp_dtype=amp_dtype,
+                               grad_accum=args.grad_accum,
+                               step_scheduler=scheduler if per_step_sched else None)
+        if not per_step_sched:
+            scheduler.step()
 
+        # val はデータセット別に計算し、全体はサンプル数で重み付き平均
+        val_by_ds = {}
         with torch.no_grad():
-            val_loss = run_epoch(sv, heatmap_crit, val_loader, None, None, DEVICE,
-                                 train=False, use_cache=False, amp_dtype=amp_dtype)
+            for ds_name, ds_loader in val_loaders:
+                val_by_ds[ds_name] = run_epoch(sv, heatmap_crit, ds_loader, None, None, DEVICE,
+                                               train=False, use_cache=False, amp_dtype=amp_dtype)
+        n_val_total = sum(len(l.dataset) for _, l in val_loaders)
+        val_loss = sum(val_by_ds[n] * len(l.dataset) for n, l in val_loaders) / n_val_total
 
         elapsed = time.time() - t0
         lr_now  = optimizer.param_groups[0]["lr"]
@@ -493,6 +616,7 @@ def main():
             "epoch":       epoch,
             "train_loss":  round(train_loss, 4),
             "val_loss":    round(val_loss,   4),
+            "val_loss_by_dataset": {k: round(v, 4) for k, v in val_by_ds.items()},
             "lr":          round(lr_now, 8),
             "elapsed_sec": round(elapsed, 1),
         }
@@ -513,15 +637,27 @@ def main():
             f"train={train_loss:.4f}  val={val_loss:.4f}  "
             f"lr={lr_now:.2e}  {elapsed:.1f}s{attn_suffix}"
         )
+        if len(val_by_ds) > 1:
+            logger.info("        val: " + "  ".join(f"{k}={v:.4f}" for k, v in val_by_ds.items()))
+
+        # 毎エポックのチェックポイント (後から PA などで最良エポックを選べるように)
+        sv_keys  = [name for name, p in sv.named_parameters() if p.requires_grad]
+        sv_state = {k: v.cpu() for k, v in sv.state_dict().items() if k in sv_keys}
+        ckpt_dir = out_dir / "epochs"
+        ckpt_dir.mkdir(exist_ok=True)
+        torch.save(
+            {"epoch": epoch, "sv_state": sv_state, "val_loss": val_loss,
+             "val_loss_by_dataset": val_by_ds, "args": vars(args)},
+            ckpt_dir / f"epoch_{epoch:03d}.pth",
+        )
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             ckpt_path     = out_dir / "best_model.pth"
-            sv_keys       = [name for name, p in sv.named_parameters() if p.requires_grad]
             torch.save(
                 {
                     "epoch":    epoch,
-                    "sv_state": {k: sv.state_dict()[k].cpu() for k in sv_keys},
+                    "sv_state": sv_state,
                     "val_loss": best_val_loss,
                     "args":     vars(args),
                 },
@@ -529,11 +665,27 @@ def main():
             )
             logger.info(f"  -> best checkpoint 保存: {ckpt_path}  (val_loss={best_val_loss:.4f})")
 
+        # 再開用のフル状態 (毎エポック上書き)。--resume <out>/last.pth で続きから回せる
+        torch.save(
+            {"epoch": epoch, "sv_state": sv_state, "val_loss": val_loss,
+             "best_val_loss": best_val_loss,
+             "optimizer": optimizer.state_dict(),
+             "scheduler": scheduler.state_dict(),
+             "scaler":    scaler.state_dict() if scaler is not None else None,
+             "args": vars(args)},
+            out_dir / "last.pth.tmp",
+        )
+        os.replace(out_dir / "last.pth.tmp", out_dir / "last.pth")
+
         with open(out_dir / "history.json", "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2, ensure_ascii=False)
 
         if probes and args.vis_every > 0 and epoch % args.vis_every == 0:
             run_visualization(sv, sv_teacher, probes, epoch, out_dir, DEVICE, logger, teacher_mode=args.teacher)
+
+    # 毎エポックのチェックポイント (epochs/) と再開用 last.pth は学習完了後に削除 (中断時のみ残る)
+    shutil.rmtree(out_dir / "epochs", ignore_errors=True)
+    (out_dir / "last.pth").unlink(missing_ok=True)
 
     logger.info(f"学習完了。best val_loss={best_val_loss:.4f}")
     logger.info(f"チェックポイント: {out_dir / 'best_model.pth'}")

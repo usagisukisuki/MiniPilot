@@ -1,4 +1,5 @@
 # Checkpoints / pretrained weights
+result/
 ckpts_*/
 pretrained_weights/
 *.pth

@@ -23,7 +23,7 @@ train:
   num_workers:           4
   max_train:             null
   max_val:               null
-  out:                   "./ckpts_minilm-l6"
+  out:                   "./result/ckpts_minilm-l6"
   resume:                null
   amp:                   true
   seed:                  42

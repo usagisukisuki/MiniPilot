@@ -478,7 +478,7 @@ class TinySteerViT(nn.Module):
         device = images.device
         tok = self.tokenizer(
             texts, padding=True, truncation=True,
-            max_length=64, return_tensors="pt",
+            max_length=128, return_tensors="pt",
         )
         tok = {k: v.to(device) for k, v in tok.items()}
         with torch.no_grad():

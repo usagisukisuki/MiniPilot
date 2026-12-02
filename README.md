@@ -19,22 +19,22 @@
 
 ```bash
 # MiniPilot
-python train.py --config configs/config.yaml --vision-encoder dinov3_vits --text-encoder minilm-l6 --out ./ckpts_minipilot
+python train.py --config configs/config.yaml --vision-encoder dinov3_vits --text-encoder minilm-l6 --out ./result/ckpts_minipilot
 
 # NanoPilot
-python train.py --config configs/config.yaml --vision-encoder vit_tiny --text-encoder minilm-l6 --out ./ckpts_nanopilot
+python train.py --config configs/config.yaml --vision-encoder vit_tiny --text-encoder minilm-l6 --out ./result/ckpts_nanopilot
 
 # PicoPilot
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --text-encoder minilm-l6 --out ./ckpts_picopilot
+python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --text-encoder minilm-l6 --out ./result/ckpts_picopilot
 
 # FemtoPilot
-python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --text-encoder minilm-l6 --out ./ckpts_femtopilot
+python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --text-encoder minilm-l6 --out ./result/ckpts_femtopilot
 ```
 
 ## Result
 
-Results of the CORE benchmark proxy evaluation (`test.py`). Values are in %; bold marks the best value in each column.
-Training setup shared by MiniPilot / NanoPilot: `--teacher bbox --dataset all --epochs 30`. SteerViT is the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid) evaluated with the same script.
+Results of the CORE benchmark proxy evaluation (`test.py`). Values are in %; bold marks the best value in each column among the small models (excluding SteerViT).
+MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --epochs 30` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) and is evaluated at its best-val-loss epoch (12). MiniPilot (steervit data, distill) is the same except that the teacher is the SteerViT heatmap instead of the bbox (`--teacher steervit`, precomputed with `tools/precompute_teacher.py` and loaded with `--teacher-cache`; val with `--max-val 30000`); it was stopped during epoch 27 and is evaluated at its best-val-loss epoch (13). NanoPilot is trained with `--teacher bbox --dataset all --epochs 30` (RefCOCO/+/g, VG, GQA). SteerViT is the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid) evaluated with the same script.
 
 - **PA** (Pointing Accuracy): fraction of samples where the center of the heatmap's argmax patch falls inside the GT bbox (↑)
 - **AHP** (Avg Heatmap Precision): fraction of heatmap mass inside the GT bbox (↑)
@@ -44,43 +44,47 @@ Training setup shared by MiniPilot / NanoPilot: `--teacher bbox --dataset all --
 
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| SteerViT (original) | **87.9** | **89.6** | **85.3** | **80.4** | **86.3** | **74.3** | **84.2** | 71.1 | 53.0 |
-| **MiniPilot** | 84.5 | 88.2 | 82.0 | 72.0 | 78.3 | 62.6 | 79.2 | **73.8** | **59.4** |
+| SteerViT (original) | 87.9 | 89.6 | 85.3 | 80.4 | 86.3 | 74.3 | 84.2 | 71.1 | 53.0 |
+| MiniPilot (steervit data) | 81.3 | 82.8 | 77.5 | 66.6 | 74.1 | 59.9 | 75.2 | **67.7** | 53.7 |
+| MiniPilot (steervit data, distill) | **82.9** | **85.6** | **80.1** | **71.3** | **76.5** | **62.1** | **79.3** | 67.3 | **53.8** |
 | NanoPilot | 79.0 | 79.4 | 77.6 | 64.5 | 69.4 | 58.5 | 71.4 | 64.9 | 51.7 |
 
 ### AHP (%)
 
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| SteerViT (original) | **80.1** | **84.2** | **75.4** | **74.9** | **82.2** | **66.5** | **78.0** | 61.6 | 47.9 |
-| **MiniPilot** | 76.0 | 79.1 | 73.1 | 64.5 | 71.1 | 56.0 | 69.7 | **63.7** | **53.5** |
-| NanoPilot | 67.3 | 68.2 | 66.4 | 54.3 | 57.6 | 50.0 | 59.5 | 53.6 | 44.8 |
+| SteerViT (original) | 80.1 | 84.2 | 75.4 | 74.9 | 82.2 | 66.5 | 78.0 | 61.6 | 47.9 |
+| MiniPilot (steervit data) | 68.2 | 70.4 | 66.1 | 57.9 | 63.0 | 51.7 | 66.0 | 51.9 | 41.0 |
+| MiniPilot (steervit data, distill) | **68.3** | **72.2** | 64.7 | **61.0** | **66.9** | **53.1** | **68.6** | 52.2 | 40.5 |
+| NanoPilot | 67.3 | 68.2 | **66.4** | 54.3 | 57.6 | 50.0 | 59.5 | **53.6** | **44.8** |
 
 ### PA_wrong (%)
 
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 26.0 | 28.7 | 29.2 | 28.1 | 28.8 | 30.5 | 32.6 | 23.5 | 18.2 |
-| **MiniPilot** | 20.9 | 25.0 | 22.3 | 23.7 | 26.1 | 26.6 | 30.5 | 23.3 | 17.5 |
+| MiniPilot (steervit data) | 21.5 | 26.6 | 22.9 | 24.7 | 25.8 | 25.0 | 31.4 | 23.6 | 17.8 |
+| MiniPilot (steervit data, distill) | 20.9 | 24.4 | 21.7 | 23.1 | 26.5 | 24.6 | 31.6 | 23.1 | 17.8 |
 | NanoPilot | 22.5 | 24.9 | 22.8 | 24.6 | 27.4 | 26.1 | 30.3 | 23.3 | 17.3 |
 
-- SteerViT is better on RefCOCO / RefCOCO+ / RefCOCOg. The PA gap to MiniPilot is small on RefCOCO (+1.4–3.4pt), +5.0pt on RefCOCOg and largest on RefCOCO+ (+8–12pt).
-- MiniPilot beats SteerViT on VG (+2.7pt PA) and GQA (+6.4pt PA). MiniPilot was trained with `--dataset all` (including VG and GQA), which likely helps on these in-distribution sets.
-- MiniPilot (DINOv3) is the best of the small models on every dataset. Compared with NanoPilot (ViT-Tiny), its PA is +4–9pt higher on RefCOCO, +8.9pt on VG and +7.7pt on GQA.
-- NanoPilot's RefCOCO+ / RefCOCOg / GQA numbers are taken from the text logs (`logs/test_output_minilm_l6_*.txt`).
+- SteerViT is better on RefCOCO / RefCOCO+ / RefCOCOg and VG. The PA gap to MiniPilot (steervit data, distill) is 4.0–5.2pt on RefCOCO, 4.9pt on RefCOCOg, 3.8pt on VG and largest on RefCOCO+ (9.1–12.2pt). On GQA, which neither model was trained on, MiniPilot is slightly higher (53.8 vs 53.0).
+- Distilling from SteerViT improves MiniPilot (steervit data) by +1.5–4.7pt PA on RefCOCO / RefCOCO+ / RefCOCOg and mostly raises AHP (+1.4–3.9pt on RefCOCO+ / RefCOCOg), with VG / GQA unchanged (−0.3 / +0.1pt PA). In a 5-epoch pilot (VG 500k/epoch), the SteerViT teacher beat the bbox teacher by +1.3–4.3pt PA on every set and was on par with averaging the two (`--teacher both`). Val loss bottoms out at epoch 13; the epoch-26 checkpoint is 0.3–2pt lower in PA on most sets.
+- MiniPilot (steervit data) with the bbox teacher stops improving in val loss after ~epoch 10–12. Capping VG at 1M samples/epoch (`--vg-per-epoch`) and augmentation + 1-epoch warmup (`--augment --warmup-epochs 1`) did not improve it (PA within ±2pt, AHP mostly lower).
+- MiniPilot (DINOv3) beats NanoPilot (ViT-Tiny) even with the bbox teacher: +1.4–4.7pt PA on RefCOCO+ / RefCOCOg / VG and RefCOCO val / testA (−0.1pt on RefCOCO testB), and +2.0pt on GQA although GQA is in NanoPilot's training data (`--dataset all`) and not in MiniPilot's.
+- NanoPilot's RefCOCO+ / RefCOCOg / GQA numbers are taken from the text logs (`result/ckpts_minilm_l6/logs/test_output_minilm_l6_*.txt`).
 
 ### Model size and compute (vs. SteerViT)
 
 | Model | Vision / Text | Total params | Trainable | FLOPs (B=1) | RefCOCO val PA |
 |---|---|---:|---:|---:|---:|
 | SteerViT (original) | DINOv2 ViT-B/14 / RoBERTa-large | 464.4M | 23.1M | 135.76G (336px) | 87.9 |
-| **MiniPilot** | DINOv3 ViT-S/16 / MiniLM-L6 | 53.3M (11.5%) | 9.03M | 11.55G (8.5%) | 84.5 |
+| **MiniPilot** (steervit data, distill) | DINOv3 ViT-S/16 / MiniLM-L6 | 53.3M (11.5%) | 9.03M | 11.55G (8.5%) | 82.9 |
 | NanoPilot | ViT-Tiny/16 / MiniLM-L6 | 30.5M (6.6%) | 2.30M | 3.38G (2.5%) | 79.0 |
 
 - (%) is relative to SteerViT. Trainable = connector + GatedCrossAttn + lin_seg_head.
 - Values are taken from the parameter / FLOPs tables printed by `test.py`.
 - 76% of SteerViT's parameters are in the text encoder (RoBERTa-large, 355M). For MiniPilot / NanoPilot the text side (MiniLM-L6, 22.7M) still accounts for 40–70% of the total.
-- SteerViT was evaluated with `test.py` (without `--no-steervit`); logs are in `logs/test_output_steervit_*.txt`. MiniPilot reaches 96% of SteerViT's RefCOCO val PA with 11.5% of the parameters and 8.5% of the FLOPs.
+- SteerViT was evaluated with `test.py` (without `--no-steervit`); logs are in `result/steervit_original/logs/test_output_steervit_*.txt`. MiniPilot (steervit data, distill) reaches 94% of SteerViT's RefCOCO val PA with 11.5% of the parameters and 8.5% of the FLOPs.
 
 ---
 
@@ -128,9 +132,9 @@ Changing the vision encoder automatically changes the `connector` size (`d_text 
 The setting is saved in the checkpoint and restored automatically when `test.py` loads it.
 
 ```bash
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./ckpts_picopilot
-python train.py --config configs/config.yaml --vision-encoder fastvit_t8 --out ./ckpts_fastvit
-python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --out ./ckpts_mobilevit
+python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./result/ckpts_picopilot
+python train.py --config configs/config.yaml --vision-encoder fastvit_t8 --out ./result/ckpts_fastvit
+python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --out ./result/ckpts_mobilevit
 ```
 
 ---
@@ -151,31 +155,33 @@ The text encoder is saved in the checkpoint and restored automatically when `tes
 
 ## Teacher types (`--teacher`)
 
-The `--teacher` option selects the source of the teacher soft target.
+The `--teacher` option selects the soft target the student is trained to match (soft cross-entropy on the patch logits).
 
-### `steervit` (default)
+| `--teacher` | Teacher distribution | Needs SteerViT | Used for |
+|---|---|---|---|
+| `steervit` (default) | SteerViT heatmap | yes (or a teacher cache) | MiniPilot (steervit data, distill) |
+| `bbox` | patch-overlap area of the GT bbox | no | MiniPilot (steervit data), NanoPilot |
+| `both` | 0.5 × SteerViT + 0.5 × bbox | yes (or a teacher cache) | — |
 
-Uses the heatmap of pretrained SteerViT as the teacher.
+### `steervit`
 
 ```
-full_img (224px)
+full_img (224px, the same image the student sees)
   → bicubic resize → 336px
-  → SteerViT (DINOv2-base, frozen)
-  → patch logits (24×24 = 576)
-  → softmax → bilinear resize → 14×14 → teacher_soft
+  → SteerViT (DINOv2-base + RoBERTa-large, frozen)
+  → patch logits (24×24 = 576) → softmax
+  → bilinear resize → student grid (e.g. 14×14) → renormalize → teacher_soft
 ```
 
-- Pros: high-quality soft targets produced by a model that has already learned text–image correspondence
-- Cons: loading SteerViT requires GPU memory (~1.5GB)
+- Pros: soft targets that reflect what the text refers to, from a model that already learned text–image correspondence
+- Cons: the teacher forward is expensive (~3× slower training for MiniPilot); use a [teacher cache](#teacher-cache-toolsprecompute_teacherpy) for full-scale runs
 
 ### `bbox`
 
-Uses the normalized patch-overlap area of the GT bbox as the teacher distribution.
-
 ```
 bbox [x1, y1, x2, y2] (relative coordinates)
-  → compute intersection area with each patch (14×14)
-  → normalize by area → teacher_soft
+  → intersection area with each student patch
+  → normalize → teacher_soft
 ```
 
 - Pros: no SteerViT needed, fast, faithful to the annotations
@@ -183,39 +189,54 @@ bbox [x1, y1, x2, y2] (relative coordinates)
 
 ### `both`
 
-Uses the average of the SteerViT heatmap and the bbox mask as the teacher.
-
 ```
 teacher_soft = 0.5 × steervit_soft + 0.5 × bbox_soft
 ```
 
-- Pros: supervises with both text semantics and GT location
+### Which teacher to use
+
+In a 5-epoch pilot on `--dataset steervit` (VG capped at 500k samples/epoch, MiniPilot), `steervit` gave the best PA on almost every set (+1.3–4.3pt over `bbox`); `both` was close in PA and had the best AHP on RefCOCO. The full run with `steervit` is the "MiniPilot (steervit data, distill)" row in [Result](#result).
 
 ---
 
 ## Environment
 
 ```bash
-conda activate steerdet
+conda activate tinysteer
+pip install -r requirements.txt
 ```
 
-Required packages: `torch`, `timm >= 1.0`, `transformers`, `torchvision`, `pycocotools`, `tqdm`, `matplotlib`, `pyyaml`
+Required packages: `torch`, `torchvision`, `timm >= 1.0`, `transformers`, `pycocotools`, `tqdm`, `matplotlib`, `numpy`, `Pillow`, `pyyaml`, and `steervit` (installed from GitHub by `requirements.txt`; needed for `--teacher steervit/both` and for the SteerViT comparison in `test.py`).
 
 ---
 
 ## Datasets
 
-| Dataset | Path | Notes |
-|-------------|------|------|
-| RefCOCO | `/data2/kato/dataset/coco/refcoco/` | `refs(unc).p` + `instances.json` |
-| COCO 2017 | `/data2/kato/dataset/coco/` | `train2017/`, `val2017/`, `annotations/` |
-| Visual Genome | `/data2/kato/dataset/vg/` | `region_descriptions.json` |
-| GQA | `/data2/kato/dataset/GQA/` | `*_sceneGraphs.json` |
-| BDD100k | `/data2/kato/dataset/BDD100k/` | WIP |
-| LVIS | `/data2/kato/dataset/lvis/` | WIP |
-| Object365 | WIP | WIP |
+| Dataset | `--dataset` | Path | Notes |
+|-------------|---|------|------|
+| RefCOCO / RefCOCO+ / RefCOCOg | `refcoco` / `refcoco+` / `refcocog` | `/data2/kato/dataset/coco/{refcoco,refcoco+,refcocog}/` | `refs(unc).p` / `refs(umd).p` + `instances.json`; one referring expression is sampled at random per epoch |
+| COCO 2017 | `coco` | `/data2/kato/dataset/coco/` | `train2017/`, `val2017/`, `annotations/` |
+| Visual Genome | `vg` | `/data2/kato/dataset/vg/` | `region_descriptions.json`; no official split, last 5% of images (by ID) is val |
+| GQA | `gqa` | `/data2/kato/dataset/GQA/` | `*_sceneGraphs.json` |
+| LVIS (DAM captions) | `lvis` | `/data2/kato/dataset/dam/` + COCO images | Describe Anything localized captions; bbox from the mask |
+| Mapillary (DAM captions) | `mapillary` | `/data2/kato/dataset/dam/` + `/data2/kato/dataset/mapillary/` | same as above |
 
-Paths can be changed in the `paths` section of `config.yaml`.
+Presets that concatenate several datasets:
+
+| `--dataset` | Contents | Train samples |
+|---|---|---:|
+| `all` | RefCOCO, RefCOCO+, RefCOCOg, VG, GQA | — |
+| `steervit` | RefCOCO, RefCOCO+, RefCOCOg, VG, LVIS, Mapillary (SteerViT's training data; no GQA) | 4.87M (VG 4.31M) |
+
+Paths can be changed in the `paths` section of `config.yaml` or with `--coco-root` / `--vg-root` / `--gqa-root` / `--dam-root` / `--mapillary-root`.
+
+### Image cache (`tools/build_img_cache.py`)
+
+Random reads of the original images from an HDD make the DataLoader I/O-bound. `tools/build_img_cache.py` resizes every train/val image to the student input size once (JPEG q=98, 4:4:4; the same aspect-ignoring resize the dataset does), and `--img-cache` (or `IMG_CACHE=` for `train.sh`) reads from it.
+
+```bash
+python tools/build_img_cache.py --dataset steervit --size 224 --out /data2/kato/dataset/img_cache_224
+```
 
 ---
 
@@ -238,7 +259,7 @@ train:
   epochs:       50
   batch_size:   64
   lr:           3.0e-4
-  out:          "./ckpts"
+  out:          "./result/ckpts"
   ...
 
 test:
@@ -260,46 +281,81 @@ python train.py --config configs/config.yaml --epochs 30 --batch-size 128 --text
 
 ## Training
 
+### `train.sh` (recommended)
+
+```bash
+# bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset=all]
+CUDA_VISIBLE_DEVICES=0 IMG_CACHE=/data2/kato/dataset/img_cache_224 bash train.sh minipilot steervit
+```
+
+`train.sh` fixes `--text-encoder minilm-l6 --teacher bbox --epochs 15 --num-workers 4` and a per-model batch size (MiniPilot: 256 × grad-accum 2). The results in [Result](#result) were trained with `--epochs 30`; best val loss was at epoch 12–13, so the default is now 15 (the cosine schedule is per run, so a 15-epoch run decays the lr twice as fast). The output goes to `./result/ckpts_<model>` (`all`) or `./result/ckpts_<model>_<dataset>`. Environment variables:
+
+| Variable | Effect |
+|---|---|
+| `IMG_CACHE=<dir>` | read images from the [image cache](#image-cache-toolsbuild_img_cachepy) |
+| `TAG=<name>` | append `_<name>` to the output directory |
+| `EXTRA="<args>"` | extra `train.py` arguments; they come last, so they override the fixed ones (e.g. `--teacher`) |
+| `RESUME=<ckpt>` | resume from `<out>/last.pth` (the log is appended) |
+
+### `train.py`
+
 ```bash
 # Run with the default settings in config.yaml
 python train.py --config configs/config.yaml
 
-# Train with a different text encoder
-python train.py --config configs/config.yaml --text-encoder tinybert-l4 --out ./ckpts_tinybert_l4
-python train.py --config configs/config.yaml --text-encoder tinybert-l6 --out ./ckpts_tinybert_l6
-python train.py --config configs/config.yaml --text-encoder minilm-l6   --out ./ckpts_minilm_l6
+# Different text / vision encoder
+python train.py --config configs/config.yaml --text-encoder minilm-l6 --out ./result/ckpts_minilm_l6
+python train.py --config configs/config.yaml --vision-encoder dinov3_vits --out ./result/ckpts_dinov3_vits
 
-# bbox mask teacher (no SteerViT needed, fast)
+# bbox teacher (no SteerViT needed, fast)
 python train.py --config configs/config.yaml --teacher bbox
 
-# Train with a different vision encoder
-python train.py --config configs/config.yaml --vision-encoder dinov3_vits         --out ./ckpts_dinov3_vits
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./ckpts_picopilot
-python train.py --config configs/config.yaml --vision-encoder fastvit_t8           --out ./ckpts_fastvit
-python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs        --out ./ckpts_mobilevit
-
-# Train with a teacher cache (SteerViT is not loaded)
-python precompute_teacher.py --dataset refcoco --out ./teacher_cache/refcoco       # precompute (first time only)
-python train.py --config configs/config.yaml --teacher-cache ./teacher_cache/refcoco       # heatmap distillation only
-python train.py --config configs/config.yaml --teacher-cache ./teacher_cache/refcoco --attn-distil  # with attn distillation
-
-# Train on all datasets
+# All datasets
 python train.py --config configs/config.yaml --dataset all --batch-size 512 --teacher bbox
 ```
 
-Default settings:
+Default settings (`train.py` without `--config`):
 
 | Setting | Value |
 |------|---|
-| backbone | vit_tiny_patch16_224 (ImageNet pretrained) |
+| backbone | `vit_tiny` (ImageNet pretrained, frozen) |
 | text encoder | `distilroberta` (frozen) |
 | teacher | `steervit` |
-| full image size (student) | 224×224 |
+| full image size (student) | 224×224 (256×256 for `fastvit_t8` / `mobilevit_xxs`) |
 | full image size (teacher) | 336×336 (bicubic resize internally) |
-| epochs | 50 |
-| batch size | 64 |
-| lr | 3e-4 (CosineAnnealing → 3e-6) |
-| optimizer | AdamW (weight_decay=1e-2) |
+| epochs / batch size | 50 / 64 |
+| lr | 3e-4, cosine per epoch → 3e-6 (`--warmup-epochs > 0`: linear warmup + per-step cosine) |
+| optimizer | AdamW (weight_decay=1e-2), bf16 AMP |
+| best checkpoint | lowest total val loss |
+
+### Distillation from SteerViT (MiniPilot, steervit data)
+
+The "MiniPilot (steervit data, distill)" result was trained in two steps:
+
+```bash
+# 1. Precompute the SteerViT heatmaps for all train samples (~2.5h on one 24GB GPU, 5.8GB)
+CUDA_VISIBLE_DEVICES=0 python tools/precompute_teacher.py --dataset steervit \
+    --img-cache /data2/kato/dataset/img_cache_224 \
+    --steervit-ckpt ./pretrained_weights/steervit_dinov2_base.pth \
+    --out /data2/kato/dataset/teacher_cache_steervit
+
+# 2. Train with the cache (same recipe as the bbox baseline, only the teacher changes)
+CUDA_VISIBLE_DEVICES=0 IMG_CACHE=/data2/kato/dataset/img_cache_224 TAG=distill \
+EXTRA="--teacher steervit --teacher-cache /data2/kato/dataset/teacher_cache_steervit --max-val 30000" \
+    bash train.sh minipilot steervit
+```
+
+With the cache an epoch takes ~85 min (the same as the bbox teacher); with the live teacher it would be ~4.5h. Val loss was lowest at epoch 13 and rose slowly afterwards, so the run was stopped during epoch 27. Val loss is not comparable across `--teacher` modes; compare runs with `test.sh`.
+
+### Other options tried (not used for the results)
+
+| Option | Effect |
+|---|---|
+| `--vg-per-epoch N` | use a random subset of N VG samples per epoch (presets with VG only) |
+| `--augment` | bbox-preserving random crop (scale 0.6–1) + brightness/contrast jitter; no flip (texts contain left/right). Not compatible with `--teacher-cache` |
+| `--warmup-epochs E` | linear warmup for E epochs, then per-step cosine |
+
+On `--dataset steervit` with the bbox teacher none of these beat the plain recipe (PA within ±2pt, AHP mostly lower).
 
 ---
 
@@ -361,111 +417,59 @@ Compared with plain `--teacher steervit`, enabling attn-distil adds the followin
 | Student forward speed | slower, because attention maps are collected from all blocks |
 | VRAM | increases, because attention maps of all blocks are kept |
 
-→ To speed up training, use the **teacher cache** (`precompute_teacher.py`).
+The teacher cache made by `tools/precompute_teacher.py` stores only the heatmap, so attention distillation always runs the teacher live.
 
 ---
 
-## Teacher cache (`precompute_teacher.py`)
+## Teacher cache (`tools/precompute_teacher.py`)
 
-With `--teacher steervit` or `--attn-distil`, SteerViT runs on every batch, which slows training down.  
-If you **precompute and save SteerViT's outputs** with `precompute_teacher.py`, training only reads from the cache without loading SteerViT.
+With `--teacher steervit` / `both`, SteerViT runs on every training batch, which makes MiniPilot training ~3× slower. `tools/precompute_teacher.py` computes the SteerViT heatmap once for every train sample, and `--teacher-cache` reads it during training instead of running the teacher.
 
-### Saved files
+### What is stored
 
 | File | Content | Shape | dtype |
 |---------|------|------|-------|
-| `soft.dat` | softmax heatmap | (N, 576) | float16 |
-| `sa.dat` | compressed SA attention distribution | (N, n_blocks, 576) | float16 |
-| `ca.dat` | compressed CA attention distribution | (N, n_blocks, 576) | float16 |
-| `meta.json` | metadata | — | JSON |
+| `soft.dat` | softmax heatmap (24×24, before resizing to the student grid) | (N, 576) | float16 |
+| `meta.json` | `n_samples`, `teacher_grid`, `index_mode: "rows"`, `dataset`, `sub_rows`, image sizes, ckpt path, seed | — | JSON |
+| `progress.json` | resume point while running (deleted when finished) | — | JSON |
 
-With `--no-attn`, `sa.dat` / `ca.dat` are skipped (recommended for heatmap-only distillation).
+- One row per **text**: RefCOCO / RefCOCO+ / RefCOCOg have several referring expressions per object and training samples one at random each epoch, so every expression gets its own row (`dataset.TeacherRowIndex`). Other datasets have one row per sample. For `--dataset steervit` this is 5,067,358 rows (RefCOCO 120,624 / RefCOCO+ 120,191 / RefCOCOg 80,512 / VG 4,310,348 / LVIS 337,608 / Mapillary 98,075).
+- The teacher input is computed exactly as in live training (the 224px student image, through the image cache, bicubic to 336px, bf16). Cached and live heatmaps differ by L1 ≈ 0.017, the same as live vs. live with a different batch size (bf16 noise).
+- SA / CA attention maps are not stored.
 
-How SA/CA are compressed:
-- **SA**: CLS→patch attention averaged over heads → normalized → (576,) per block
-- **CA**: patch→text attention averaged over heads and text → normalized → (576,) per block
-
-### Step 1: Generate the cache
-
-**Local** (`precompute_teacher.py`):
+### Generate
 
 ```bash
-# Save heatmap + SA/CA (when combined with --attn-distil)
-python precompute_teacher.py \
-    --dataset refcoco \
-    --out ./teacher_cache/refcoco \
-    --split train
-
-# Heatmap only (faster, when not using attn distillation)
-python precompute_teacher.py \
-    --dataset refcoco \
-    --out ./teacher_cache/refcoco_noattn \
-    --split train \
-    --no-attn
-
-# Same for the val set
-python precompute_teacher.py --dataset refcoco --out ./teacher_cache/refcoco_val --split val
+CUDA_VISIBLE_DEVICES=0 python tools/precompute_teacher.py --dataset steervit \
+    --img-cache /data2/kato/dataset/img_cache_224 \
+    --steervit-ckpt ./pretrained_weights/steervit_dinov2_base.pth \
+    --out /data2/kato/dataset/teacher_cache_steervit
 ```
 
-Resulting directory structure:
-
-```
-teacher_cache/
-  refcoco/    meta.json  soft.dat  sa.dat  ca.dat
-  refcoco+/   meta.json  soft.dat  ...
-  refcocog/   ...
-  vg/         ...
-  gqa/        ...
-```
+If it is interrupted, run the same command again to continue from `progress.json`. `meta.json` is written only when every row is done.
 
 | Option | Default | Description |
 |-----------|-----------|------|
-| `--dataset` | (required) | `refcoco` / `refcoco+` / `refcocog` / `vg` / `gqa` / `coco` |
+| `--dataset` | `steervit` | dataset or preset (must match training) |
 | `--out` | (required) | output directory |
-| `--split` | `train` | `train` / `val` |
-| `--no-attn` | off | do not save SA/CA (soft heatmap only) |
-| `--steervit-ckpt` | config | SteerViT checkpoint path |
-| `--batch-size` | `32` | batch size |
-| `--num-workers` | `4` | number of DataLoader workers |
+| `--steervit-ckpt` | (required) | SteerViT checkpoint |
+| `--img-cache` | — | image cache (use the same one as in training) |
+| `--full-img-size` | `224` | student input size, i.e. the image size the teacher receives during training |
+| `--seed` | `42` | must match training |
+| `--batch-size` / `--num-workers` | `256` / `4` | |
+| `--max-rows` | — | compute only the first N rows (for testing; no `meta.json` is written) |
 
-### Step 2: Train with the cache
-
-**Local** (`train.py`):
+### Train with the cache
 
 ```bash
-# Heatmap distillation only (SteerViT is not loaded)
-python train.py --config configs/config.yaml \
-    --dataset refcoco \
-    --teacher-cache ./teacher_cache/refcoco_noattn
-
-# Attn distillation from the cache too (requires a cache generated with SA/CA)
-python train.py --config configs/config.yaml \
-    --dataset refcoco \
-    --teacher-cache ./teacher_cache/refcoco \
-    --attn-distil
+python train.py ... --dataset steervit --teacher steervit --teacher-cache /data2/kato/dataset/teacher_cache_steervit
 ```
 
 When `--teacher-cache` is given:
-- SteerViT is **not loaded** (faster startup, less VRAM)
-- `fix_text=True` makes text selection deterministic so it matches the cache
-- sample indices are attached to each batch so the cache is looked up correctly
-- with `--dataset all`, `MultiTeacherCache` automatically combines the subdirectories
-
-Cache directory structure for `--dataset all`:
-
-```
-teacher_cache/          ← root directory passed to --teacher-cache
-  refcoco/   meta.json  soft.dat  [sa.dat  ca.dat]
-  refcoco+/  ...
-  refcocog/  ...
-  vg/        ...
-  gqa/       ...
-```
-
-> **Note 1**: Build the cache for the **train split only**.  
-> The val set does not run SteerViT in the first place, so it is already fast (no cache needed).  
-> **Note 2**: Do not pass `--max-train` when using `--dataset all` + `--teacher-cache`.  
-> `max_train` changes the size of each sub-dataset, so the indices no longer match the cache.
+- training batches carry the cache row of the chosen text and the heatmap is read from the cache; `train.py` checks at startup that the number of rows and the dataset name match the training data
+- SteerViT is still loaded for validation and visualization, which run the teacher live (use `--max-val` to keep validation short)
+- `--vg-per-epoch` works; `--augment` and `--max-train` do not (the images / row layout would no longer match)
+- `--attn-distil` needs SA / CA in the cache, which this script does not produce. Caches in the old per-dataset format (`soft.dat` + `sa.dat` + `ca.dat`, indexed by sample, `MultiTeacherCache` for `--dataset all`) are still readable, but the script that made them is not in this repository
 
 ---
 
@@ -480,15 +484,22 @@ teacher_cache/          ← root directory passed to --teacher-cache
 | `--vision-encoder` | `vit_tiny` | `vit_tiny` / `dinov3_vits` / `efficientformerv2_s0` / `fastvit_t8` / `mobilevit_xxs` |
 | `--teacher` | `steervit` | teacher type: `steervit` / `bbox` / `both` |
 | `--no-pretrained-backbone` | — | randomly initialize the vision backbone as well |
-| `--dataset` | `refcoco` | `refcoco` / `refcoco+` / `refcocog` / `vg` / `gqa` / `coco` / `all` |
+| `--dataset` | `refcoco` | `refcoco` / `refcoco+` / `refcocog` / `vg` / `gqa` / `lvis` / `mapillary` / `coco` / `all` / `steervit` |
+| `--max-train` / `--max-val` | all | limit the number of samples (split evenly over the datasets of a preset) |
 | `--epochs` | `50` | number of training epochs |
 | `--batch-size` | `64` | batch size |
-| `--val-batch-size` | `16` | batch size of the val loader |
+| `--grad-accum` | `1` | gradient accumulation steps (effective batch = batch size × this) |
+| `--val-batch-size` | `16` | batch size of the val loader (the teacher runs live in val) |
 | `--lr` | `3e-4` | initial learning rate |
 | `--weight-decay` | `1e-2` | AdamW weight decay |
+| `--warmup-epochs` | `0` | > 0: linear warmup + per-step cosine; 0: per-epoch cosine |
+| `--vg-per-epoch` | — | random subset of VG samples per epoch (presets with VG) |
+| `--augment` | off | bbox-preserving crop + brightness/contrast jitter |
 | `--amp` | on | mixed precision (bf16 on GPUs that support it, otherwise FP16 + GradScaler) |
-| `--resume` | — | resume from a checkpoint |
-| `--out` | `./ckpts` | output directory |
+| `--num-workers` | `4` | DataLoader workers (each uses ~5–6GB RAM with the steervit preset) |
+| `--seed` | `42` | random seed |
+| `--resume` | — | resume from `<out>/last.pth` (optimizer / scheduler / history are restored) |
+| `--out` | `./result/ckpts` | output directory |
 | `--vis-every` | `5` | visualize heatmaps every N epochs (0 to disable) |
 | `--vis-n` | `4` | number of probes collected automatically from the val set |
 | `--vis-samples` | — | custom probe JSON |
@@ -496,10 +507,9 @@ teacher_cache/          ← root directory passed to --teacher-cache
 | `--attn-weight` | `1.0` | overall weight of the attention distillation loss |
 | `--sa-weight` | `1.0` | weight of the SA loss |
 | `--ca-weight` | `1.0` | weight of the CA loss |
-| `--teacher-cache` | — | directory of a precomputed teacher cache (generated by `precompute_teacher.py`) |
-| `--coco-root` | (config) | root path of the COCO dataset |
-| `--vg-root` | (config) | root path of Visual Genome |
-| `--gqa-root` | (config) | root path of GQA |
+| `--teacher-cache` | — | precomputed teacher cache (`tools/precompute_teacher.py`) |
+| `--img-cache` | — | resized image cache (`tools/build_img_cache.py`) |
+| `--coco-root` / `--vg-root` / `--gqa-root` / `--dam-root` / `--mapillary-root` | (config) | dataset root paths |
 | `--steervit-ckpt` | (config) | SteerViT checkpoint path |
 
 ### test.py
@@ -528,14 +538,19 @@ teacher_cache/          ← root directory passed to --teacher-cache
 ## Output
 
 ```
-ckpts/
-  train.log          # timestamped log
-  history.json       # train/val loss per epoch
-  best_model.pth     # checkpoint with the best val_loss
+result/ckpts/
+  best_model.pth     # checkpoint with the best val_loss (used for evaluation)
+  history.json       # train/val loss per epoch (val also per dataset)
+  logs/
+    train.log          # timestamped log
+    train_output.log   # full stdout (train.sh)
+    test_output_best.log  # evaluation of best_model.pth (when run)
   vis/
     epoch_000.png    # before training (initial state)
     epoch_005.png
     ...
+  epochs/epoch_XXX.pth  # per-epoch checkpoints  ┐ deleted when training finishes;
+  last.pth              # full state for resume  ┘ kept only if the run was interrupted
 ```
 
 Structure of `best_model.pth`:
@@ -545,14 +560,14 @@ Structure of `best_model.pth`:
     "epoch":    int,
     "sv_state": dict,   # state_dict of connector + gated_cross_attn + lin_seg_head
     "val_loss": float,
-    "args":     dict,   # all training arguments, including text_encoder
+    "args":     dict,   # all training arguments, including text_encoder / vision_encoder
 }
 ```
 
-Resume:
+`last.pth` additionally holds `optimizer`, `scheduler`, `scaler` and `best_val_loss`. Resume:
 
 ```bash
-python train.py --config configs/config.yaml --resume ./ckpts/best_model.pth
+python train.py ... --resume ./result/ckpts/last.pth      # or RESUME=... bash train.sh ...
 ```
 
 ---
@@ -608,22 +623,25 @@ The text encoder is restored automatically from the checkpoint.
 ### Examples
 
 ```bash
+# All datasets (RefCOCO / RefCOCO+ / RefCOCOg / VG / GQA, without the SteerViT comparison); used for the Result tables
+bash test.sh ./result/ckpts_minipilot_steervit_distill/best_model.pth
+
 # Evaluate using the paths in config.yaml
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth
 
 # Specify a split
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth --split val
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --split val
 
 # Switch datasets
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth --dataset refcoco+
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth --dataset vg
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth --dataset gqa
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset refcoco+
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset vg
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset gqa
 
 # Limit the number of samples for a quick check
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth --max-samples 500
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --max-samples 500
 
 # Skip the comparison with SteerViT (TinySteerViT only)
-python test.py --config configs/config.yaml --ckpt ./ckpts_picopilot_all/best_model.pth --no-steervit
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --no-steervit
 ```
 
 ---
@@ -638,11 +656,16 @@ MiniPilot/
                           # TeacherCache / MultiTeacherCache
                           # AttnDistilLoss / HeatmapSoftCELoss
                           # TEXT_ENCODERS / VISION_ENCODERS
-  dataset.py              # RefCOCOLocalDataset / COCODetDataset / VGRegionDataset
-                          # GQASceneGraphDataset / _IndexedWrapper / build_loaders
+  dataset.py              # RefCOCOLocalDataset / COCODetDataset / VGRegionDataset / GQASceneGraphDataset / DAMDataset
+                          # DATASET_PRESETS / build_loaders / image cache
+                          # TeacherRowIndex / _TeacherRowWrapper (teacher-cache rows)
+                          # _CappedConcatSampler (--vg-per-epoch) / _AugmentWrapper (--augment)
   train.py                # training script
   test.py                 # CORE benchmark evaluation script
+  tools/
+    build_img_cache.py    # resized image cache (--img-cache)
+    precompute_teacher.py # SteerViT teacher cache (--teacher-cache)
   requirements.txt        # requirements
-  train.sh                # training example (bash train.sh <minipilot|nanopilot|picopilot|femtopilot>)
-  test.sh                 # evaluation example (bash test.sh <ckpt_path>)
+  train.sh                # training (bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset])
+  test.sh                 # evaluation on all datasets (bash test.sh <ckpt_path>)
 ```
