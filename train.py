@@ -51,6 +51,7 @@ from model import (
     MultiTeacherCache,
     TeacherCache,
     TinySteerViT,
+    parse_gca_blocks,
     TEXT_ENCODERS,
     VISION_ENCODERS,
     STEERVIT_CKPT,
@@ -252,6 +253,12 @@ def parse_args():
     p.add_argument("--teacher",  type=str,   default="steervit",
                    choices=["steervit", "bbox", "both"])
     p.add_argument("--no-pretrained-backbone", action="store_true", default=False)
+    p.add_argument("--gca-mask", action=argparse.BooleanOptionalAction, default=True,
+                   help="GCA で text の padding トークンをマスクする (--no-gca-mask で旧挙動)")
+    p.add_argument("--gca-pos", type=str, default="pre", choices=["pre", "post"],
+                   help="GCA の位置: pre = 各ブロックの self-attn の前 (SteerViT と同じ) / post = ブロックの後 (旧)")
+    p.add_argument("--gca-blocks", type=str, default="all",
+                   help='GCA を置くブロック (ViT 系のみ): all / odd / even / "6-11" / "1,3,5" / "0,6-11"')
     p.add_argument("--text-encoder", type=str, default="distilroberta",
                    choices=list(TEXT_ENCODERS))
     p.add_argument("--vision-encoder", type=str, default="vit_tiny",
@@ -280,6 +287,11 @@ def parse_args():
     p.add_argument("--vis-n",       type=int, default=4)
     p.add_argument("--vis-samples", type=str, default=None)
     # ── Attention distillation ────────────────────────────────────────────
+    p.add_argument("--mid-sup-blocks", type=str, default=None,
+                   help='中間層の教師づけをするブロック ("8-10" など、--gca-blocks と同じ書式)。'
+                        "そのブロックの出力に final norm + lin_seg_head をかけたヒートマップも教師に合わせる")
+    p.add_argument("--mid-sup-weight", type=float, default=0.0,
+                   help="中間層の教師づけの重み (ブロック平均の soft CE にかける)。0 で無効")
     p.add_argument("--attn-distil", action="store_true", default=False)
     p.add_argument("--attn-weight", type=float, default=1.0)
     p.add_argument("--sa-weight",   type=float, default=1.0)
@@ -287,6 +299,8 @@ def parse_args():
     # ── Teacher cache ─────────────────────────────────────────────────────
     p.add_argument("--teacher-cache", type=str, default=None,
                    help="事前計算済み教師キャッシュディレクトリ")
+    p.add_argument("--teacher-cache-ram", action=argparse.BooleanOptionalAction, default=None,
+                   help="教師キャッシュを RAM に読み込む (HDD のランダム読み対策)。未指定なら --attn-distil 時のみ有効")
 
     # 優先順位: CLI引数 > config.yaml > ハードコードデフォルト
     p.set_defaults(**cfg_defaults)
@@ -297,8 +311,10 @@ def parse_args():
 
 def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
               use_cache=False, print_every=50, amp_dtype=torch.float32, grad_accum=1,
-              step_scheduler=None):
+              step_scheduler=None, components: dict | None = None):
+    """components に dict を渡すと、損失の内訳 (heatmap / sa / ca) のエポック平均を書き込む。"""
     sv.train(train)
+    comp_sums    = {"heatmap": 0.0, "sa": 0.0, "ca": 0.0, "mid": 0.0}
     total_loss   = 0.0
     n_batches    = 0
     n_nan        = 0
@@ -353,6 +369,10 @@ def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
                     step_scheduler.step()   # warmup 使用時は optimizer step ごとに lr 更新
         total_loss += loss.item()
         n_batches  += 1
+        comp_sums["heatmap"] += heatmap_crit.last_heatmap_loss
+        comp_sums["sa"]      += heatmap_crit.last_sa_loss
+        comp_sums["ca"]      += heatmap_crit.last_ca_loss
+        comp_sums["mid"]     += heatmap_crit.last_mid_loss
         if n_batches % print_every == 0 or n_batches == n_total:
             elapsed = time.time() - t0
             avg_loss = total_loss / n_batches
@@ -361,6 +381,8 @@ def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
                 f"  [{phase}] {n_batches:4d}/{n_total}  loss={avg_loss:.4f}  {elapsed:.0f}s{nan_info}",
                 flush=True,
             )
+    if components is not None:
+        components.update({k: v / max(n_batches, 1) for k, v in comp_sums.items()})
     return total_loss / max(n_batches, 1)
 
 
@@ -383,7 +405,12 @@ def main():
         pretrained_backbone=not args.no_pretrained_backbone,
         text_encoder=args.text_encoder,
         vision_encoder=args.vision_encoder,
+        gca_mask=args.gca_mask,
+        gca_pos=args.gca_pos,
+        gca_blocks=args.gca_blocks,
     ).to(DEVICE)
+    gca_blk = getattr(sv.vision_model, "gca_blocks", None)
+    logger.info(f"  GCA: padding mask={args.gca_mask}  position={args.gca_pos}  blocks={gca_blk}")
 
     for name, param in sv.named_parameters():
         param.requires_grad_(
@@ -414,7 +441,8 @@ def main():
         if args.dataset == "all":
             teacher_cache = MultiTeacherCache(args.teacher_cache)
         else:
-            teacher_cache = TeacherCache(args.teacher_cache)
+            in_ram = args.teacher_cache_ram if args.teacher_cache_ram is not None else args.attn_distil
+            teacher_cache = TeacherCache(args.teacher_cache, in_memory=in_ram)
         use_cache = True
         logger.info(
             f"  n_samples={teacher_cache.meta['n_samples']}"
@@ -490,7 +518,12 @@ def main():
         sa_weight=args.sa_weight,
         ca_weight=args.ca_weight,
         teacher_cache=teacher_cache,
+        mid_sup_blocks=parse_gca_blocks(args.mid_sup_blocks, len(sv.vision_model.trunk.blocks))
+                       if args.mid_sup_blocks else None,
+        mid_sup_weight=args.mid_sup_weight,
     ).to(DEVICE)
+    if heatmap_crit.mid_sup_blocks:
+        logger.info(f"  中間層の教師づけ: blocks={heatmap_crit.mid_sup_blocks}  weight={args.mid_sup_weight}")
 
     resume_ckpt = None
     if args.resume:
@@ -593,10 +626,13 @@ def main():
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
 
+        # 損失の内訳は train のエポック平均を記録する (val は attn を計算せず last_* を 0 で上書きするため)
+        train_comp = {}
         train_loss = run_epoch(sv, heatmap_crit, train_loader, optimizer, scaler, DEVICE,
                                train=True, use_cache=use_cache, amp_dtype=amp_dtype,
                                grad_accum=args.grad_accum,
-                               step_scheduler=scheduler if per_step_sched else None)
+                               step_scheduler=scheduler if per_step_sched else None,
+                               components=train_comp)
         if not per_step_sched:
             scheduler.step()
 
@@ -620,18 +656,24 @@ def main():
             "lr":          round(lr_now, 8),
             "elapsed_sec": round(elapsed, 1),
         }
+        if heatmap_crit.mid_sup_blocks:
+            log["train_heatmap_loss"] = round(train_comp["heatmap"], 4)
+            log["train_mid_loss"]     = round(train_comp["mid"], 4)
         if attn_weight > 0:
-            log["last_heatmap_loss"] = round(heatmap_crit.last_heatmap_loss, 4)
-            log["last_sa_loss"]      = round(heatmap_crit.last_sa_loss, 4)
-            log["last_ca_loss"]      = round(heatmap_crit.last_ca_loss, 4)
+            log["train_heatmap_loss"] = round(train_comp["heatmap"], 4)
+            log["train_sa_loss"]      = round(train_comp["sa"], 4)
+            log["train_ca_loss"]      = round(train_comp["ca"], 4)
         history.append(log)
 
         attn_suffix = (
-            f"  hmap={heatmap_crit.last_heatmap_loss:.4f}"
-            f"  sa={heatmap_crit.last_sa_loss:.4f}"
-            f"  ca={heatmap_crit.last_ca_loss:.4f}"
+            f"  hmap={train_comp['heatmap']:.4f}"
+            f"  sa={train_comp['sa']:.4f}"
+            f"  ca={train_comp['ca']:.4f}"
             if attn_weight > 0 else ""
         )
+        if heatmap_crit.mid_sup_blocks:
+            attn_suffix += f"  hmap={train_comp['heatmap']:.4f}  mid={train_comp['mid']:.4f}" if attn_weight <= 0 \
+                           else f"  mid={train_comp['mid']:.4f}"
         logger.info(
             f"[{epoch:3d}/{args.epochs}] "
             f"train={train_loss:.4f}  val={val_loss:.4f}  "

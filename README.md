@@ -34,7 +34,7 @@ python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --te
 ## Result
 
 Results of the CORE benchmark proxy evaluation (`test.py`). Values are in %; bold marks the best value in each column among the small models (excluding SteerViT).
-MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --epochs 30` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) and is evaluated at its best-val-loss epoch (12). MiniPilot (steervit data, distill) is the same except that the teacher is the SteerViT heatmap instead of the bbox (`--teacher steervit`, precomputed with `tools/precompute_teacher.py` and loaded with `--teacher-cache`; val with `--max-val 30000`); it was stopped during epoch 27 and is evaluated at its best-val-loss epoch (13). NanoPilot is trained with `--teacher bbox --dataset all --epochs 30` (RefCOCO/+/g, VG, GQA). SteerViT is the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid) evaluated with the same script.
+MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --epochs 30` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) and is evaluated at its best-val-loss epoch (12). MiniPilot (steervit data, distill) is the same except that the teacher is the SteerViT heatmap instead of the bbox (`--teacher steervit`, precomputed with `tools/precompute_teacher.py` and loaded with `--teacher-cache`; val with `--max-val 30000`); it was stopped during epoch 27 and is evaluated at its best-val-loss epoch (13). MiniPilot (steervit data, distill, GCA fix) uses the same teacher cache with two changes to the GCA: it runs before each block's self-attention as in SteerViT (`--gca-pos pre`), and it ignores text padding tokens (`--gca-mask`). MiniPilot (steervit data, distill, GCA 6–11) is GCA fix with GCA only in blocks 6–11 (`--gca-blocks 6-11`, half the GCA parameters). Both are trained for 15 epochs and evaluated at their best-val-loss epoch (15). NanoPilot is trained with `--teacher bbox --dataset all --epochs 30` (RefCOCO/+/g, VG, GQA). SteerViT is the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid) evaluated with the same script.
 
 - **PA** (Pointing Accuracy): fraction of samples where the center of the heatmap's argmax patch falls inside the GT bbox (↑)
 - **AHP** (Avg Heatmap Precision): fraction of heatmap mass inside the GT bbox (↑)
@@ -45,8 +45,10 @@ MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --e
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 87.9 | 89.6 | 85.3 | 80.4 | 86.3 | 74.3 | 84.2 | 71.1 | 53.0 |
-| MiniPilot (steervit data) | 81.3 | 82.8 | 77.5 | 66.6 | 74.1 | 59.9 | 75.2 | **67.7** | 53.7 |
-| MiniPilot (steervit data, distill) | **82.9** | **85.6** | **80.1** | **71.3** | **76.5** | **62.1** | **79.3** | 67.3 | **53.8** |
+| MiniPilot (steervit data) | 81.3 | 82.8 | 77.5 | 66.6 | 74.1 | 59.9 | 75.2 | 67.7 | 53.7 |
+| MiniPilot (steervit data, distill) | 82.9 | 85.6 | 80.1 | 71.3 | 76.5 | 62.1 | 79.3 | 67.3 | 53.8 |
+| MiniPilot (steervit data, distill, GCA fix) | 87.1 | **90.0** | 83.1 | 75.1 | 82.1 | 66.3 | **81.2** | 71.6 | **58.7** |
+| MiniPilot (steervit data, distill, GCA 6–11) | **87.7** | **90.0** | **85.0** | **76.7** | **83.5** | **68.7** | 81.0 | **71.9** | **58.7** |
 | NanoPilot | 79.0 | 79.4 | 77.6 | 64.5 | 69.4 | 58.5 | 71.4 | 64.9 | 51.7 |
 
 ### AHP (%)
@@ -55,8 +57,10 @@ MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --e
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 80.1 | 84.2 | 75.4 | 74.9 | 82.2 | 66.5 | 78.0 | 61.6 | 47.9 |
 | MiniPilot (steervit data) | 68.2 | 70.4 | 66.1 | 57.9 | 63.0 | 51.7 | 66.0 | 51.9 | 41.0 |
-| MiniPilot (steervit data, distill) | **68.3** | **72.2** | 64.7 | **61.0** | **66.9** | **53.1** | **68.6** | 52.2 | 40.5 |
-| NanoPilot | 67.3 | 68.2 | **66.4** | 54.3 | 57.6 | 50.0 | 59.5 | **53.6** | **44.8** |
+| MiniPilot (steervit data, distill) | 68.3 | 72.2 | 64.7 | 61.0 | 66.9 | 53.1 | 68.6 | 52.2 | 40.5 |
+| MiniPilot (steervit data, distill, GCA fix) | 75.1 | 79.4 | 70.3 | 67.0 | 74.0 | 58.3 | 71.8 | 60.4 | 50.3 |
+| MiniPilot (steervit data, distill, GCA 6–11) | **75.5** | **80.0** | **71.0** | **67.9** | **74.9** | **59.6** | **72.1** | **60.6** | **50.4** |
+| NanoPilot | 67.3 | 68.2 | 66.4 | 54.3 | 57.6 | 50.0 | 59.5 | 53.6 | 44.8 |
 
 ### PA_wrong (%)
 
@@ -65,8 +69,13 @@ MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --e
 | SteerViT (original) | 26.0 | 28.7 | 29.2 | 28.1 | 28.8 | 30.5 | 32.6 | 23.5 | 18.2 |
 | MiniPilot (steervit data) | 21.5 | 26.6 | 22.9 | 24.7 | 25.8 | 25.0 | 31.4 | 23.6 | 17.8 |
 | MiniPilot (steervit data, distill) | 20.9 | 24.4 | 21.7 | 23.1 | 26.5 | 24.6 | 31.6 | 23.1 | 17.8 |
+| MiniPilot (steervit data, distill, GCA fix) | 21.4 | 24.8 | 23.7 | 24.7 | 26.0 | 28.6 | 30.9 | 23.5 | 17.8 |
+| MiniPilot (steervit data, distill, GCA 6–11) | 21.7 | 25.1 | 22.3 | 24.1 | 26.5 | 27.9 | 31.3 | 23.4 | 17.8 |
 | NanoPilot | 22.5 | 24.9 | 22.8 | 24.6 | 27.4 | 26.1 | 30.3 | 23.3 | 17.3 |
 
+- Fixing the GCA (GCA fix vs distill) is the largest single gain: +3.0–5.6pt PA on RefCOCO / RefCOCO+ (+1.9pt on RefCOCOg, +4.3pt on VG, +4.9pt on GQA) and +3.2–9.8pt AHP.
+- Keeping GCA only in blocks 6–11 (GCA 6–11 vs GCA fix) halves the GCA parameters (8.88M → 4.44M) and still improves PA by +1.4–2.4pt on RefCOCO+ and +1.9pt on RefCOCO testB (−0.1 to +0.6pt elsewhere, −0.1pt on RefCOCOg) and AHP on every set (+0.1–1.3pt). The shallow GCAs had near-zero gates (layer-wise analysis in `analysis/gca/README.md`).
+- MiniPilot (steervit data, distill, GCA 6–11) is the best (or tied best) small model in every column except RefCOCOg PA, where GCA fix is 0.1pt higher (81.15 vs 81.03 before rounding). It matches or beats SteerViT on RefCOCO (PA −0.2 / +0.4 / −0.3pt on val / testA / testB), VG (+0.8pt) and GQA (+5.7pt); the PA gap remains on RefCOCO+ (2.8–5.6pt) and RefCOCOg (3.2pt), and AHP is 4.2–7.3pt lower on RefCOCO / RefCOCO+ / RefCOCOg.
 - SteerViT is better on RefCOCO / RefCOCO+ / RefCOCOg and VG. The PA gap to MiniPilot (steervit data, distill) is 4.0–5.2pt on RefCOCO, 4.9pt on RefCOCOg, 3.8pt on VG and largest on RefCOCO+ (9.1–12.2pt). On GQA, which neither model was trained on, MiniPilot is slightly higher (53.8 vs 53.0).
 - Distilling from SteerViT improves MiniPilot (steervit data) by +1.5–4.7pt PA on RefCOCO / RefCOCO+ / RefCOCOg and mostly raises AHP (+1.4–3.9pt on RefCOCO+ / RefCOCOg), with VG / GQA unchanged (−0.3 / +0.1pt PA). In a 5-epoch pilot (VG 500k/epoch), the SteerViT teacher beat the bbox teacher by +1.3–4.3pt PA on every set and was on par with averaging the two (`--teacher both`). Val loss bottoms out at epoch 13; the epoch-26 checkpoint is 0.3–2pt lower in PA on most sets.
 - MiniPilot (steervit data) with the bbox teacher stops improving in val loss after ~epoch 10–12. Capping VG at 1M samples/epoch (`--vg-per-epoch`) and augmentation + 1-epoch warmup (`--augment --warmup-epochs 1`) did not improve it (PA within ±2pt, AHP mostly lower).
@@ -78,7 +87,9 @@ MiniPilot (steervit data) is trained with `--teacher bbox --dataset steervit --e
 | Model | Vision / Text | Total params | Trainable | FLOPs (B=1) | RefCOCO val PA |
 |---|---|---:|---:|---:|---:|
 | SteerViT (original) | DINOv2 ViT-B/14 / RoBERTa-large | 464.4M | 23.1M | 135.76G (336px) | 87.9 |
-| **MiniPilot** (steervit data, distill) | DINOv3 ViT-S/16 / MiniLM-L6 | 53.3M (11.5%) | 9.03M | 11.55G (8.5%) | 82.9 |
+| MiniPilot (steervit data, distill) | DINOv3 ViT-S/16 / MiniLM-L6 | 53.3M (11.5%) | 9.03M | 11.55G (8.5%) | 82.9 |
+| MiniPilot (steervit data, distill, GCA fix) | DINOv3 ViT-S/16 / MiniLM-L6 | 53.3M (11.5%) | 9.03M | 11.55G (8.5%) | 87.1 |
+| **MiniPilot** (steervit data, distill, GCA 6–11) | DINOv3 ViT-S/16 / MiniLM-L6 | 48.9M (10.5%) | 4.59M | 10.69G (7.9%) | 87.7 |
 | NanoPilot | ViT-Tiny/16 / MiniLM-L6 | 30.5M (6.6%) | 2.30M | 3.38G (2.5%) | 79.0 |
 
 - (%) is relative to SteerViT. Trainable = connector + GatedCrossAttn + lin_seg_head.

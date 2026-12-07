@@ -110,32 +110,87 @@ TEXT_ENCODERS: dict[str, dict] = {
 }
 
 
-# ─── Student self-attn capture ───────────────────────────────────────────────
-def _student_sa_capture(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
-    """Patched forward: runs normal fused attention, then computes only CLS-row
-    attention weights (O(N) memory vs O(N²) for the full map).
-
-    _captured_sa shape: (B, H, 1, N)  — only the CLS query row.
-    _sa_loss uses s_map[:, :, 0, num_prefix_s:] so this is sufficient.
-    """
-    B, N, C = x.shape
-    qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-    q, k, v = qkv.unbind(0)
+# ─── Self-attn capture (CLS→patch) ─────────────────────────────────────────────
+def _attn_qk(self, x: torch.Tensor, rope=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """timm の Attention / EvaAttention と同じ手順で q, k を計算する (B, H, N, d)。
+    EvaAttention (DINOv3) の q/k/v 個別 bias と RoPE (prefix token 以外に適用) にも対応。"""
+    B, N, _ = x.shape
+    if getattr(self, "qkv", None) is not None:
+        if getattr(self, "q_bias", None) is not None:
+            qkv_bias = torch.cat((self.q_bias, self.k_bias, self.v_bias))
+            if getattr(self, "qkv_bias_separate", False):
+                qkv = self.qkv(x) + qkv_bias
+            else:
+                qkv = F.linear(x, weight=self.qkv.weight, bias=qkv_bias)
+        else:
+            qkv = self.qkv(x)
+        q, k, _ = qkv.reshape(B, N, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4).unbind(0)
+    else:
+        q = self.q_proj(x).reshape(B, N, self.num_heads, -1).transpose(1, 2)
+        k = self.k_proj(x).reshape(B, N, self.num_heads, -1).transpose(1, 2)
     q, k = self.q_norm(q), self.k_norm(k)
+    if rope is not None:
+        from timm.layers import apply_rot_embed_cat
+        npt  = self.num_prefix_tokens
+        half = getattr(self, "rotate_half", False)
+        q = torch.cat([q[:, :, :npt], apply_rot_embed_cat(q[:, :, npt:], rope, half=half)], dim=2)
+        k = torch.cat([k[:, :, :npt], apply_rot_embed_cat(k[:, :, npt:], rope, half=half)], dim=2)
+    return q, k
 
-    # Full forward with fused kernel (flash attention) — no grad needed for capture
-    x_out = F.scaled_dot_product_attention(q, k, v)
-    x_out = x_out.transpose(1, 2).reshape(B, N, C)
-    x_out = self.proj(x_out)
-    x_out = self.proj_drop(x_out)
 
-    # CLS-only attention row: (B, H, 1, N) — cheap O(N) computation
-    with torch.no_grad():
-        cls_q = q[:, :, :1, :]                            # (B, H, 1, d)
-        attn_cls = (cls_q * self.scale) @ k.transpose(-2, -1)  # (B, H, 1, N)
-        self._captured_sa = attn_cls.softmax(dim=-1)
+def _sa_capture_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """attn.forward の差し替え: 出力は元の forward そのまま。加えて CLS query 行の
+    attention (B, H, 1, N) を self._captured_sa に保存する (勾配あり、O(N) メモリ)。"""
+    out = self._orig_forward(x, *args, **kwargs)
+    q, k = _attn_qk(self, x, kwargs.get("rope"))
+    scale = getattr(self, "scale", q.shape[-1] ** -0.5)
+    self._captured_sa = ((q[:, :, :1, :] * scale) @ k.transpose(-2, -1)).float().softmax(dim=-1)
+    return out
 
-    return x_out
+
+def _patch_sa_capture(attn: nn.Module) -> None:
+    attn._orig_forward = attn.forward
+    attn.forward = types.MethodType(_sa_capture_forward, attn)
+
+
+def _unpatch_sa_capture(attn: nn.Module):
+    sa = getattr(attn, "_captured_sa", None)
+    attn.forward = attn._orig_forward
+    del attn._orig_forward
+    attn._captured_sa = None
+    return sa
+
+
+# ─── Attention map → patch 上の分布 ────────────────────────────────────────────
+def sa_cls_dist(sa: torch.Tensor, num_prefix: int) -> torch.Tensor:
+    """(B, H, 1, N_all) CLS 行 → head 平均・patch のみ・正規化 (B, N_patch)。"""
+    v = sa[:, :, 0, num_prefix:].float().mean(dim=1)
+    return v / v.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+
+def ca_content_dist(ca: torch.Tensor, num_prefix: int, text_mask: torch.Tensor) -> torch.Tensor:
+    """(B, H, N_q, L) patch→text の CA → 各 patch が「内容語」に向けた attention 量の分布 (B, N_patch)。
+    text 方向の softmax なので token 平均は全 patch で 1/L になり情報がない。代わりに先頭 (CLS/<s>)・
+    末尾 (SEP/</s>)・padding を除いた token への質量を patch ごとに取り、patch 上で正規化する。
+    text_mask: (B, L) bool, True = 有効 token。tokenizer が違う教師・生徒でも比べられる。"""
+    a = ca[:, :, num_prefix:, :].float().mean(dim=1)                  # (B, N, L)
+    content = text_mask.clone().bool()
+    content[:, 0] = False
+    eos = text_mask.long().sum(dim=-1) - 1
+    content[torch.arange(content.shape[0], device=content.device), eos] = False
+    m = (a * content[:, None, :].to(a.dtype)).sum(dim=-1)              # (B, N)
+    return m / m.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+
+def align_dist(t: torch.Tensor, grid: int) -> torch.Tensor:
+    """(B, tg*tg) 分布 → (B, grid*grid) bilinear 補間・再正規化。"""
+    tg = int(round(t.shape[-1] ** 0.5))
+    if tg == grid:
+        return t
+    B = t.shape[0]
+    t = F.interpolate(t.reshape(B, 1, tg, tg).float(), size=(grid, grid), mode="bilinear", align_corners=False)
+    t = t.reshape(B, grid * grid).clamp(min=0)
+    return t / t.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
 
 # ─── GatedCrossAttn ──────────────────────────────────────────────────────────
@@ -155,24 +210,48 @@ class GatedCrossAttn(nn.Module):
         x: torch.Tensor,
         kv: torch.Tensor,
         return_attn: bool = False,
+        key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # x: (B, N, d_model)  kv: (B, M, d_kv)
+        # key_padding_mask: (B, M) bool, True = padding (attention しない)
         kv_proj = self.proj_kv(self.norm_kv(kv))
         q = self.norm_q(x)
         if return_attn:
             # need_weights=True disables Flash Attention; use it only when required
             out, attn_w = self.attn(
                 q, kv_proj, kv_proj,
+                key_padding_mask=key_padding_mask,
                 need_weights=True,
                 average_attn_weights=False,
             )
         else:
-            out, _ = self.attn(q, kv_proj, kv_proj, need_weights=False)
+            out, _ = self.attn(q, kv_proj, kv_proj, key_padding_mask=key_padding_mask,
+                               need_weights=False)
             attn_w = None
         result = x + self.gate.tanh() * out
         if return_attn:
             return result, attn_w  # attn_w: (B, H, N_q, N_k)
         return result
+
+
+def parse_gca_blocks(spec: str, n_blocks: int) -> list[int]:
+    """"all" / "odd" / "even" / "6-11" / "1,3,5" / "0,6-11" → ブロック番号のリスト。"""
+    spec = spec.strip().lower()
+    if spec == "all":
+        return list(range(n_blocks))
+    if spec == "odd":
+        return list(range(1, n_blocks, 2))
+    if spec == "even":
+        return list(range(0, n_blocks, 2))
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        elif part:
+            out.add(int(part))
+    return sorted(out)
 
 
 # ─── _ViTBackbone (共通基底: timm ViT スタイル) ──────────────────────────────
@@ -189,11 +268,33 @@ class _ViTBackbone(nn.Module):
         self.trunk = timm.create_model(
             model_name, pretrained=pretrained, num_classes=0, img_size=img_size
         )
+        # GCA の位置: False = 各ブロックの後 (旧), True = 各ブロックの self-attn の前 (SteerViT と同じ)
+        self.gca_pre = False
         d = self.trunk.embed_dim
         n = len(self.trunk.blocks)
         self.gated_cross_attn = nn.ModuleList([
             GatedCrossAttn(d, d) for _ in range(n)
         ])
+        self.gca_blocks = list(range(n))   # GCA を置くブロック番号
+        # 中間層の教師づけ用: ここに入れたブロックの出力 (final norm 前) を forward ごとに self.captured へ保存
+        self.capture_blocks: tuple[int, ...] = ()
+        self.captured: dict[int, torch.Tensor] = {}
+
+    def set_gca_blocks(self, blocks: list[int]) -> None:
+        """GCA を指定ブロックだけに置く。state_dict のキー (gated_cross_attn.<block>.*) は全ブロック版と同じ。"""
+        n = len(self.trunk.blocks)
+        blocks = sorted(set(blocks))
+        if not blocks or blocks[0] < 0 or blocks[-1] >= n:
+            raise ValueError(f"gca_blocks must be within 0..{n - 1}, got {blocks}")
+        d = self.trunk.embed_dim
+        self.gated_cross_attn = nn.ModuleDict({str(i): GatedCrossAttn(d, d) for i in blocks})
+        self.gca_blocks = blocks
+
+    def gca_items(self) -> list[tuple[int, nn.Module]]:
+        """(ブロック番号, GatedCrossAttn) のリスト。"""
+        if isinstance(self.gated_cross_attn, nn.ModuleDict):
+            return [(int(k), m) for k, m in self.gated_cross_attn.items()]
+        return list(enumerate(self.gated_cross_attn))
 
     def forward(
         self,
@@ -216,18 +317,37 @@ class _ViTBackbone(nn.Module):
         sa_maps: list | None = [] if return_attn else None
         ca_maps: list | None = [] if return_attn else None
 
-        for block, ca in zip(t.blocks, self.gated_cross_attn):
+        def _run_block(x):
             if return_attn:
-                orig_fwd = block.attn.forward
-                block.attn.forward = types.MethodType(_student_sa_capture, block.attn)
-                x = block(x) if rope is None else block(x, rope=rope)
-                sa_maps.append(block.attn._captured_sa)
-                block.attn.forward = orig_fwd
-                x, ca_w = ca(x, text_feats, return_attn=True)
+                _patch_sa_capture(block.attn)
+                try:
+                    x = block(x) if rope is None else block(x, rope=rope)
+                finally:
+                    sa_maps.append(_unpatch_sa_capture(block.attn))
+                return x
+            return block(x) if rope is None else block(x, rope=rope)
+
+        def _run_ca(x):
+            if return_attn:
+                x, ca_w = ca(x, text_feats, return_attn=True, key_padding_mask=attn_mask)
                 ca_maps.append(ca_w)
+                return x
+            return ca(x, text_feats, key_padding_mask=attn_mask)
+
+        gca_of = dict(self.gca_items())
+        self.captured = {}
+        for bi, block in enumerate(t.blocks):
+            ca = gca_of.get(bi)
+            if ca is None:                      # このブロックには GCA なし
+                if return_attn:
+                    ca_maps.append(None)
+                x = _run_block(x)
+            elif self.gca_pre:
+                x = _run_block(_run_ca(x))
             else:
-                x = block(x) if rope is None else block(x, rope=rope)
-                x = ca(x, text_feats)
+                x = _run_ca(_run_block(x))
+            if bi in self.capture_blocks:
+                self.captured[bi] = x
 
         x = t.norm(x)
         if return_attn:
@@ -301,10 +421,10 @@ class _StemStageBackbone(nn.Module):
             B, C, H, W = x.shape
             x_flat = x.flatten(2).transpose(1, 2)    # (B, H*W, C_i)
             if return_attn:
-                x_flat, ca_w = ca(x_flat, text_feats, return_attn=True)
+                x_flat, ca_w = ca(x_flat, text_feats, return_attn=True, key_padding_mask=attn_mask)
                 ca_maps.append(ca_w)  # keep in graph: grad trains GCA directly
             else:
-                x_flat = ca(x_flat, text_feats)
+                x_flat = ca(x_flat, text_feats, key_padding_mask=attn_mask)
             x = x_flat.transpose(1, 2).reshape(B, C, H, W)
 
         x = t.final_conv(x)                          # (B, final_dim, H', W')
@@ -377,10 +497,10 @@ class EfficientFormerV2Backbone(nn.Module):
                 x_flat = x.flatten(2).transpose(1, 2)    # (B, H*W, C_i)
                 ca = next(gca_iter)
                 if return_attn:
-                    x_flat, ca_w = ca(x_flat, text_feats, return_attn=True)
+                    x_flat, ca_w = ca(x_flat, text_feats, return_attn=True, key_padding_mask=attn_mask)
                     ca_maps.append(ca_w)
                 else:
-                    x_flat = ca(x_flat, text_feats)
+                    x_flat = ca(x_flat, text_feats, key_padding_mask=attn_mask)
                 x = x_flat.transpose(1, 2).reshape(B, C, H, W)
 
         x = t.norm(x)                                # BatchNorm2d (no dim change)
@@ -426,8 +546,22 @@ class TinySteerViT(nn.Module):
         pretrained_backbone: bool = True,
         text_encoder: str = "distilroberta",
         vision_encoder: str = "vit_tiny",
+        gca_mask: bool = False,
+        gca_pos: str = "post",
+        gca_blocks: str | None = None,
     ):
+        """
+        gca_mask: True で GCA が text の padding トークンを見ないようにする (key_padding_mask)。
+                  False (旧) だとバッチ内の padding 数で出力が変わる。
+        gca_pos : "post" = 各ブロックの後 (旧) / "pre" = 各ブロックの self-attn の前 (SteerViT と同じ)。
+                  ViT 系 (vit_tiny / dinov3_vits) のみ。他は常にステージ/ブロックの後。
+        gca_blocks: GCA を置くブロック (ViT 系のみ)。None / "all" = 全ブロック、"odd" / "even"、
+                  "6-11" のような範囲、"1,3,5" のようなリスト (組み合わせ可: "0,6-11")。
+        旧チェックポイントとの互換のためデフォルトは旧挙動。学習時は train.py のデフォルト (mask あり / pre) を使う。
+        """
         super().__init__()
+        if gca_pos not in ("post", "pre"):
+            raise ValueError(f"gca_pos must be 'post' or 'pre', got {gca_pos!r}")
         if text_encoder not in TEXT_ENCODERS:
             raise ValueError(
                 f"Unknown text_encoder {text_encoder!r}. "
@@ -456,6 +590,18 @@ class TinySteerViT(nn.Module):
             "dinov3_vits":           DINOv3ViTSBackbone,
         }
         self.vision_model = _backbone_cls[vision_encoder](pretrained=pretrained_backbone)
+        self.gca_mask = gca_mask
+        self.gca_pos  = gca_pos
+        if gca_pos == "pre":
+            if not isinstance(self.vision_model, _ViTBackbone):
+                raise ValueError(f"gca_pos='pre' は ViT 系のみ対応 (vision_encoder={vision_encoder})")
+            self.vision_model.gca_pre = True
+        self.gca_blocks = gca_blocks
+        if gca_blocks not in (None, "all"):
+            if not isinstance(self.vision_model, _ViTBackbone):
+                raise ValueError(f"gca_blocks は ViT 系のみ対応 (vision_encoder={vision_encoder})")
+            n_blk = len(self.vision_model.trunk.blocks)
+            self.vision_model.set_gca_blocks(parse_gca_blocks(gca_blocks, n_blk))
 
         d_vis                  = self.vision_model.trunk.embed_dim
         self.connector         = nn.Linear(d_text, d_vis)
@@ -485,7 +631,9 @@ class TinySteerViT(nn.Module):
             text_out = self.text_model(**tok)
         text_seq   = text_out.last_hidden_state          # (B, L, d_text)
         text_feats = self.connector(text_seq)             # (B, L, d_vis)
-        return self.vision_model(images, text_feats, return_attn=return_attn)
+        self._last_text_mask = tok["attention_mask"].bool()   # (B, L) 有効 token (attn 蒸留用)
+        pad_mask   = (tok["attention_mask"] == 0) if self.gca_mask else None
+        return self.vision_model(images, text_feats, attn_mask=pad_mask, return_attn=return_attn)
 
 
 # ─── Bbox → patch distribution ───────────────────────────────────────────────
@@ -524,18 +672,16 @@ class TeacherCache:
     """
     事前計算済み SteerViT 教師出力を保持する numpy memmap ベースのキャッシュ。
 
-    キャッシュディレクトリ構成:
-      meta.json  - メタデータ (n_samples, teacher_grid, n_blocks, ca_valid, ...)
-      soft.dat   - (N, T) float16 memmap  T = teacher_grid**2
-      sa.dat     - (N, B, T) float16 memmap  (attn=True 時のみ)
-      ca.dat     - (N, B, T) float16 memmap  (attn=True 時のみ)
-
-    SA/CA はヘッド平均・正規化済み分布として格納する:
-      SA[i]: CLS→patch 注意の head 平均・正規化 (576,) per block
-      CA[i]: patch→text 注意の head 平均・text 平均・正規化 (576,) per block (blocks with CA)
+    キャッシュディレクトリ構成 (tools/precompute_teacher.py):
+      meta.json  - メタデータ (n_samples, teacher_grid, index_mode, has_attn, attn_grid, n_blocks, ca_blocks, ...)
+      soft.dat   - (N, teacher_grid**2) float16  SteerViT ヒートマップ (softmax)
+      sa.dat     - (N, n_blocks, attn_grid**2) float16       各ブロックの CLS→patch 分布 (sa_cls_dist)
+      ca.dat     - (N, len(ca_blocks), attn_grid**2) float16  GCA があるブロックの内容語 CA 分布 (ca_content_dist)
+    attn は生徒のグリッド (attn_grid) に補間済み。has_attn=True は全行の計算が終わってから書かれる。
+    旧形式 (ca.dat が (N, n_blocks, T) で ca_valid を持つ) も読める。
     """
 
-    def __init__(self, cache_dir: str):
+    def __init__(self, cache_dir: str, in_memory: bool = False):
         import json, os
         import numpy as np
         self._np = np
@@ -545,47 +691,66 @@ class TeacherCache:
         with open(meta_path, encoding="utf-8") as f:
             self.meta = json.load(f)
 
-        N   = self.meta["n_samples"]
-        T   = self.meta["teacher_grid"] ** 2
-        B   = self.meta["n_blocks"]
+        N = self.meta["n_samples"]
         self.teacher_grid = self.meta["teacher_grid"]
-        self.ca_valid     = self.meta["ca_valid"]  # list[bool] length B
-
         self.soft = np.memmap(
-            os.path.join(cache_dir, "soft.dat"), dtype="float16", mode="r", shape=(N, T)
+            os.path.join(cache_dir, "soft.dat"), dtype="float16", mode="r", shape=(N, self.teacher_grid ** 2)
         )
         sa_path = os.path.join(cache_dir, "sa.dat")
-        if os.path.exists(sa_path):
-            self.sa = np.memmap(sa_path, dtype="float16", mode="r", shape=(N, B, T))
-            self.ca = np.memmap(
-                os.path.join(cache_dir, "ca.dat"), dtype="float16", mode="r", shape=(N, B, T)
-            )
-            self.has_attn = True
-        else:
-            self.sa = self.ca = None
-            self.has_attn = False
+        self.has_attn = bool(self.meta.get("has_attn", os.path.exists(sa_path)))
+        self.sa = self.ca = None
+        if self.has_attn:
+            B  = self.meta["n_blocks"]
+            Ta = self.meta.get("attn_grid", self.teacher_grid) ** 2
+            if "ca_blocks" in self.meta:
+                self.ca_blocks = list(self.meta["ca_blocks"])
+            else:
+                self.ca_blocks = [i for i, v in enumerate(self.meta["ca_valid"]) if v]
+            n_ca = len(self.ca_blocks) if "ca_blocks" in self.meta else B
+            self._ca_compact = "ca_blocks" in self.meta
+            self.sa = np.memmap(sa_path, dtype="float16", mode="r", shape=(N, B, Ta))
+            self.ca = np.memmap(os.path.join(cache_dir, "ca.dat"), dtype="float16", mode="r", shape=(N, n_ca, Ta))
+        if in_memory:
+            # HDD 上の memmap へのランダム読みは遅い (attn 込みで ~42GB) ので、先頭で RAM に順次読み込む
+            self.soft = self._load_ram(self.soft)
+            if self.has_attn:
+                self.sa = self._load_ram(self.sa)
+                self.ca = self._load_ram(self.ca)
+        self.ca_valid = self.meta.get("ca_valid", [])
+
+    def _load_ram(self, mm, chunk_bytes: int = 256 << 20):
+        # memmap 経由だと 4KB 単位のページフォルトになり HDD で極端に遅いので、大きな read で順次読む
+        import time
+        out = self._np.empty(mm.shape, dtype=mm.dtype)
+        buf = memoryview(out.reshape(-1).view(self._np.uint8))
+        t0 = time.time()
+        with open(mm.filename, "rb", buffering=0) as f:
+            pos = 0
+            while pos < len(buf):
+                n = f.readinto(buf[pos:pos + chunk_bytes])
+                if not n:
+                    raise IOError(f"short read: {mm.filename} {pos}/{len(buf)}")
+                pos += n
+        print(f"  teacher cache RAM 読み込み: {mm.filename} {out.nbytes / 2**30:.1f}GB  {time.time() - t0:.0f}s", flush=True)
+        return out
 
     def get_soft(self, indices: list[int], device) -> torch.Tensor:
         arr = self._np.array(self.soft[indices], dtype=self._np.float32)
         return torch.from_numpy(arr).to(device)
 
     def get_attn(self, indices: list[int], device) -> tuple[list, list]:
-        """
-        Returns (sa_maps, ca_maps) with compressed distributions:
-          sa_maps[i]: (B_batch, T) float32 tensor  or None
-          ca_maps[i]: (B_batch, T) float32 tensor  or None
-        AttnDistilLoss._sa_loss/_ca_loss detects dim()==2 and treats as pre-computed.
-        """
+        """(sa_maps, ca_maps): ブロックごとの (B_batch, T) float32 分布、CA がないブロックは None。"""
         if not self.has_attn:
-            raise RuntimeError("このキャッシュには SA/CA データが含まれていません (--no-attn で作成)")
-        sa_arr = self._np.array(self.sa[indices], dtype=self._np.float32)  # (B, n_blocks, T)
-        ca_arr = self._np.array(self.ca[indices], dtype=self._np.float32)
+            raise RuntimeError("このキャッシュには SA/CA がありません (precompute_teacher.py --attn-only で追加)")
+        idx = self._np.sort(self._np.asarray(indices))
+        order = self._np.argsort(self._np.argsort(self._np.asarray(indices)))  # 元の順に戻す
+        sa_arr = self._np.array(self.sa[idx], dtype=self._np.float32)[order]
+        ca_arr = self._np.array(self.ca[idx], dtype=self._np.float32)[order]
         n_blocks = sa_arr.shape[1]
         sa_maps = [torch.from_numpy(sa_arr[:, i, :]).to(device) for i in range(n_blocks)]
-        ca_maps = [
-            torch.from_numpy(ca_arr[:, i, :]).to(device) if self.ca_valid[i] else None
-            for i in range(n_blocks)
-        ]
+        ca_maps: list = [None] * n_blocks
+        for j, b in enumerate(self.ca_blocks):
+            ca_maps[b] = torch.from_numpy(ca_arr[:, j if self._ca_compact else b, :]).to(device)
         return sa_maps, ca_maps
 
 
@@ -667,138 +832,82 @@ def _teacher_forward_collect(
     num_prefix_t: int,
 ) -> tuple[torch.Tensor, list, list]:
     """
-    Single teacher forward that returns (soft_heatmap, sa_maps, ca_maps).
-    Patches each block's attn.forward with _student_sa_capture to capture
-    CLS-row attention weights into blk.attn._captured_sa.
+    教師の 1 回の forward で (soft_heatmap, sa_dists, ca_dists) を返す。
+      soft_heatmap: (B, tg*tg)
+      sa_dists[i] : (B, tg*tg) 各ブロックの CLS→patch 分布 (sa_cls_dist)
+      ca_dists[i] : (B, tg*tg) GCA があるブロックの内容語 CA 分布 (ca_content_dist)、ないブロックは None
     """
     teacher_imgs = F.interpolate(
         imgs, size=(teacher_img_size, teacher_img_size),
         mode="bicubic", align_corners=False,
     )
     blocks = sv_teacher.vision_model.trunk.blocks
+    tok = sv_teacher.tokenizer(list(texts), padding=True, truncation=True, max_length=512, return_tensors="pt")
+    text_mask = tok["attention_mask"].bool().to(imgs.device)
 
-    orig_fwds = []
     for blk in blocks:
-        orig_fwds.append(blk.attn.forward)
-        blk.attn.forward = types.MethodType(_student_sa_capture, blk.attn)
+        _patch_sa_capture(blk.attn)
         gca = getattr(blk, "gated_cross_attn", None)
         if gca is not None:
             gca.cross_attn.save_attn = True
+    try:
+        tf = sv_teacher.forward(teacher_imgs, list(texts))
+    finally:
+        sa_raw, ca_raw = [], []
+        for blk in blocks:
+            sa_raw.append(_unpatch_sa_capture(blk.attn))
+            gca = getattr(blk, "gated_cross_attn", None)
+            if gca is not None:
+                ca_raw.append(gca.cross_attn.attn_map)
+                gca.cross_attn.save_attn = False
+                gca.cross_attn.attn_map = None
+            else:
+                ca_raw.append(None)
 
-    tf = sv_teacher.forward(teacher_imgs, list(texts))
-
-    sa_maps, ca_maps = [], []
-    for blk, orig_fwd in zip(blocks, orig_fwds):
-        sa_maps.append(getattr(blk.attn, "_captured_sa", None))
-        blk.attn.forward = orig_fwd
-        gca = getattr(blk, "gated_cross_attn", None)
-        if gca is not None:
-            ca_maps.append(gca.cross_attn.attn_map)
-            gca.cross_attn.save_attn = False
-            gca.cross_attn.attn_map = None
-        else:
-            ca_maps.append(None)
-
+    sa_dists = [sa_cls_dist(a, num_prefix_t) for a in sa_raw]
+    ca_dists = [None if a is None else ca_content_dist(a, num_prefix_t, text_mask) for a in ca_raw]
     tp      = tf[:, num_prefix_t:, :]
     logits  = sv_teacher.lin_seg_head(tp).squeeze(-1)
-    soft    = F.softmax(logits, dim=-1)
-    return soft, sa_maps, ca_maps
+    soft    = F.softmax(logits.float(), dim=-1)
+    return soft, sa_dists, ca_dists
 
 
 class AttnDistilLoss(nn.Module):
     """
-    Block-wise KL-divergence distillation on attention maps.
+    ブロックごとの attention map 蒸留 (KL(teacher || student))。ブロック番号で対応を取る。
 
-    Self-attn (SA):
-      - CLS→patch attention の head 平均 → (B, N_patches)
-      - Teacher 24×24 を student 14×14 に bilinear 補間
-      - KL div(teacher || student)
-
-    Cross-attn (CA):
-      - patch token の attention を head 平均 + text token 平均 → (B, N_patches)
-      - Teacher が cross-attn を持たないブロック (None) はスキップ
-      - 同様に bilinear 補間して KL div
+    SA: 各ブロックの CLS→patch attention (head 平均、prefix/register token 除外、正規化)
+    CA: GCA の patch→text attention のうち「内容語」(先頭・末尾の特殊 token と padding 以外) への
+        質量を patch ごとに取った分布。教師に GCA がないブロック (SteerViT は偶数ブロック) は飛ばす。
+    教師の分布 (live: 24×24 / cache: 生徒グリッドに補間済み) は生徒グリッドに bilinear 補間して比べる。
     """
 
-    def __init__(
-        self,
-        teacher_grid: int,
-        student_grid: int,
-        num_prefix_t: int,
-        num_prefix_s: int,
-    ):
+    def __init__(self, student_grid: int, num_prefix_s: int):
         super().__init__()
-        self.tg           = teacher_grid
         self.sg           = student_grid
-        self.num_prefix_t = num_prefix_t
         self.num_prefix_s = num_prefix_s
 
-    def _align(self, t_map: torch.Tensor) -> torch.Tensor:
-        """(B, tg*tg) → (B, sg*sg) bilinear, re-normalized."""
-        B = t_map.shape[0]
-        t = t_map.reshape(B, 1, self.tg, self.tg)
-        t = F.interpolate(t, size=(self.sg, self.sg), mode="bilinear", align_corners=False)
-        t = t.reshape(B, self.sg * self.sg).clamp(min=0)
-        return t / t.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-
     @staticmethod
-    def _kl(t_soft: torch.Tensor, s_soft: torch.Tensor) -> torch.Tensor:
-        """KL(t || s), both are probability vectors."""
-        log_s = (s_soft + 1e-8).log()
-        return -(t_soft * log_s).sum(dim=-1).mean()
+    def _kl(t: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        t = t.float()
+        return (t * ((t + 1e-8).log() - (s.float() + 1e-8).log())).sum(dim=-1).mean()
 
-    def _sa_loss(
-        self,
-        sa_t: list,  # list[(B, H_t, N_t+1, N_t+1) | (B, tg*tg) | None]
-        sa_s: list,  # list[(B, H_s, N_s+1, N_s+1)]
-    ) -> torch.Tensor:
-        total, count = 0.0, 0
-        for t_map, s_map in zip(sa_t, sa_s):
-            if t_map is None:
-                continue
-            if t_map.dim() == 2:
-                # 事前計算済み: (B, tg*tg) 正規化済み分布
-                t_soft = t_map
-            else:
-                # 生の注意マップ: (B, H, N+1, N+1)
-                t_vec  = t_map[:, :, 0, self.num_prefix_t:].mean(dim=1)
-                t_soft = t_vec / t_vec.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            s_vec  = s_map[:, :, 0, self.num_prefix_s:].mean(dim=1)
-            s_soft = s_vec / s_vec.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            t_soft = self._align(t_soft)
-            total += self._kl(t_soft, s_soft)
-            count += 1
-        return total / max(count, 1) if count > 0 else torch.tensor(0.0)
-
-    def _ca_loss(
-        self,
-        ca_t: list,  # list[(B, H_t, N_t+1, L_t) | (B, tg*tg) | None]
-        ca_s: list,  # list[(B, H_s, N_s+1, L_s)]
-    ) -> torch.Tensor:
-        total, count = 0.0, 0
-        for t_map, s_map in zip(ca_t, ca_s):
-            if t_map is None:
-                continue
-            if t_map.dim() == 2:
-                # 事前計算済み: (B, tg*tg) 正規化済み分布
-                t_soft = t_map
-            else:
-                # 生の注意マップ: (B, H, N+1, L)
-                t_vec  = t_map[:, :, self.num_prefix_t:, :].mean(dim=1).mean(dim=-1)
-                t_soft = t_vec / t_vec.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            s_vec  = s_map[:, :, self.num_prefix_s:, :].mean(dim=1).mean(dim=-1)
-            s_soft = s_vec / s_vec.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            t_soft = self._align(t_soft)
-            total += self._kl(t_soft, s_soft)
-            count += 1
-        return total / max(count, 1) if count > 0 else torch.tensor(0.0)
+    def _loss(self, t_maps: list, s_dists: list) -> torch.Tensor:
+        terms = [self._kl(align_dist(t, self.sg), s)
+                 for t, s in zip(t_maps, s_dists) if t is not None and s is not None]
+        if not terms:
+            return torch.zeros((), device=s_dists[0].device if s_dists and s_dists[0] is not None else "cpu")
+        return torch.stack(terms).mean()
 
     def forward(
         self,
-        sa_t: list, ca_t: list,
-        sa_s: list, ca_s: list,
+        sa_t: list, ca_t: list,          # 教師: ブロックごとの (B, T) 分布 or None
+        sa_s: list, ca_s: list,          # 生徒: 生の attention (B,H,1,N_all) / (B,H,N_q,L)
+        text_mask: torch.Tensor,         # 生徒の (B, L) 有効 token
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._sa_loss(sa_t, sa_s), self._ca_loss(ca_t, ca_s)
+        sa_sd = [None if a is None else sa_cls_dist(a, self.num_prefix_s) for a in sa_s]
+        ca_sd = [None if a is None else ca_content_dist(a, self.num_prefix_s, text_mask) for a in ca_s]
+        return self._loss(sa_t, sa_sd), self._loss(ca_t, ca_sd)
 
 
 # ─── SteerViT heatmap utility ─────────────────────────────────────────────────
@@ -848,6 +957,8 @@ class HeatmapSoftCELoss(nn.Module):
         sa_weight:         float          = 1.0,
         ca_weight:         float          = 1.0,
         teacher_cache:     "TeacherCache | None" = None,  # 事前計算済みキャッシュ
+        mid_sup_blocks:    "list[int] | None" = None,     # 中間層の教師づけをするブロック
+        mid_sup_weight:    float          = 0.0,
     ):
         assert teacher_mode in ("steervit", "bbox", "both")
         super().__init__()
@@ -873,14 +984,22 @@ class HeatmapSoftCELoss(nn.Module):
         use_cache_attn = teacher_cache is not None and teacher_cache.has_attn
         if attn_weight > 0.0 and teacher_mode in ("steervit", "both"):
             if sv_teacher is not None or use_cache_attn:
-                self.attn_distil = AttnDistilLoss(
-                    teacher_grid=teacher_grid_size,
-                    student_grid=grid_size,
-                    num_prefix_t=self.teacher_num_prefix,
-                    num_prefix_s=self.num_prefix,
-                )
+                self.attn_distil = AttnDistilLoss(student_grid=grid_size, num_prefix_s=self.num_prefix)
+
+        # 中間層の教師づけ (deep supervision): 指定ブロックの出力に final norm + lin_seg_head をかけた
+        # ヒートマップ (logit lens) も最終層と同じ教師ヒートマップに合わせる。学習時のみ (val loss は最終層のみ)。
+        self.mid_sup_blocks = sorted(mid_sup_blocks or []) if mid_sup_weight > 0 else []
+        self.mid_sup_weight = mid_sup_weight
+        if self.mid_sup_blocks:
+            vm = sv.vision_model
+            if not hasattr(vm, "capture_blocks"):
+                raise ValueError("中間層の教師づけは ViT 系のみ対応")
+            n_blk = len(vm.trunk.blocks)
+            if self.mid_sup_blocks[0] < 0 or self.mid_sup_blocks[-1] >= n_blk - 1:
+                raise ValueError(f"mid_sup_blocks は 0..{n_blk - 2} (最終ブロックは通常の損失): {self.mid_sup_blocks}")
 
         # 最後の forward で記録する内訳 (ログ用)
+        self.last_mid_loss:     float = 0.0
         self.last_heatmap_loss: float = 0.0
         self.last_sa_loss:      float = 0.0
         self.last_ca_loss:      float = 0.0
@@ -967,6 +1086,10 @@ class HeatmapSoftCELoss(nn.Module):
                 teacher_soft = 0.5 * (sv_soft + bbox_soft)
 
         # Student forward (+ attn maps if needed)
+        use_mid = bool(self.mid_sup_blocks) and compute_attn
+        vm = self.sv.vision_model
+        if hasattr(vm, "capture_blocks"):
+            vm.capture_blocks = tuple(self.mid_sup_blocks) if use_mid else ()
         if use_attn:
             sf, sa_s, ca_s = self.sv.forward(full_imgs, list(texts), return_attn=True)
         else:
@@ -979,15 +1102,27 @@ class HeatmapSoftCELoss(nn.Module):
         self.last_heatmap_loss = heatmap_loss.item()
         self.last_sa_loss      = 0.0
         self.last_ca_loss      = 0.0
+        self.last_mid_loss     = 0.0
+        total = heatmap_loss
+
+        if use_mid:
+            mids = []
+            for b in self.mid_sup_blocks:
+                h = vm.trunk.norm(vm.captured[b])[:, self.num_prefix:, :]
+                mids.append(self._soft_ce(self.sv.lin_seg_head(h).squeeze(-1), teacher_soft))
+            vm.captured = {}
+            mid_loss = torch.stack(mids).mean()
+            self.last_mid_loss = mid_loss.item()
+            total = total + self.mid_sup_weight * mid_loss
 
         if use_attn:
-            sa_loss, ca_loss = self.attn_distil(sa_t, ca_t, sa_s, ca_s)
+            sa_loss, ca_loss = self.attn_distil(sa_t, ca_t, sa_s, ca_s, self.sv._last_text_mask)
             self.last_sa_loss = sa_loss.item()
             self.last_ca_loss = ca_loss.item()
             attn_total = self.sa_weight * sa_loss + self.ca_weight * ca_loss
-            return heatmap_loss + self.attn_weight * attn_total
+            total = total + self.attn_weight * attn_total
 
-        return heatmap_loss
+        return total
 
 
 # ─── 動作確認 ─────────────────────────────────────────────────────────────────

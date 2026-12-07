@@ -622,6 +622,10 @@ def load_tiny(
         pretrained_backbone=True,
         text_encoder=text_encoder,
         vision_encoder=vision_encoder,
+        # 旧チェックポイント (キーなし) は旧挙動: mask なし / ブロックの後
+        gca_mask=train_args.get("gca_mask", False),
+        gca_pos=train_args.get("gca_pos", "post"),
+        gca_blocks=train_args.get("gca_blocks"),
     ).to(DEVICE)
     if not hasattr(sv, "img_size"):
         sv.img_size = TINY_VIT_IMG_SIZE
