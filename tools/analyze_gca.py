@@ -126,10 +126,10 @@ class TinyWrap:
         self.m = TinySteerViT(pretrained_backbone=True, text_encoder=a.get("text_encoder", "minilm-l6"),
                               vision_encoder=a.get("vision_encoder", "dinov3_vits"),
                               gca_mask=a.get("gca_mask", False), gca_pos=a.get("gca_pos", "post"),
-                              gca_blocks=a.get("gca_blocks")).to(DEV)
+                              gca_blocks=a.get("gca_blocks"), gca_heads=a.get("gca_heads")).to(DEV)
         sd = self.m.state_dict(); sd.update(c["sv_state"]); self.m.load_state_dict(sd); self.m.eval()
         self.epoch = c.get("epoch")
-        self.train_args = {k: a.get(k) for k in ("gca_pos", "gca_mask", "gca_blocks", "attn_distil",
+        self.train_args = {k: a.get(k) for k in ("gca_pos", "gca_mask", "gca_blocks", "gca_heads", "attn_distil",
                                                   "attn_weight", "sa_weight", "ca_weight", "teacher", "out")}
         self.gca_pos = a.get("gca_pos", "post")
         vm = self.m.vision_model

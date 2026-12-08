@@ -259,6 +259,8 @@ def parse_args():
                    help="GCA の位置: pre = 各ブロックの self-attn の前 (SteerViT と同じ) / post = ブロックの後 (旧)")
     p.add_argument("--gca-blocks", type=str, default="all",
                    help='GCA を置くブロック (ViT 系のみ): all / odd / even / "6-11" / "1,3,5" / "0,6-11"')
+    p.add_argument("--gca-heads", type=int, default=4,
+                   help="GCA のヘッド数 (ViT 系のみ)。内部次元は embed_dim のまま (パラメータ数は変わらない)")
     p.add_argument("--text-encoder", type=str, default="distilroberta",
                    choices=list(TEXT_ENCODERS))
     p.add_argument("--vision-encoder", type=str, default="vit_tiny",
@@ -408,9 +410,11 @@ def main():
         gca_mask=args.gca_mask,
         gca_pos=args.gca_pos,
         gca_blocks=args.gca_blocks,
+        gca_heads=args.gca_heads,
     ).to(DEVICE)
     gca_blk = getattr(sv.vision_model, "gca_blocks", None)
-    logger.info(f"  GCA: padding mask={args.gca_mask}  position={args.gca_pos}  blocks={gca_blk}")
+    logger.info(f"  GCA: padding mask={args.gca_mask}  position={args.gca_pos}  blocks={gca_blk}  "
+                f"heads={args.gca_heads}")
 
     for name, param in sv.named_parameters():
         param.requires_grad_(

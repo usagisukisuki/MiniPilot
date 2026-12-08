@@ -280,14 +280,17 @@ class _ViTBackbone(nn.Module):
         self.capture_blocks: tuple[int, ...] = ()
         self.captured: dict[int, torch.Tensor] = {}
 
-    def set_gca_blocks(self, blocks: list[int]) -> None:
-        """GCA を指定ブロックだけに置く。state_dict のキー (gated_cross_attn.<block>.*) は全ブロック版と同じ。"""
+    def set_gca_blocks(self, blocks: list[int], num_heads: int = 4) -> None:
+        """GCA を指定ブロックだけに置く。state_dict のキー (gated_cross_attn.<block>.*) は全ブロック版と同じ。
+        num_heads: GCA のヘッド数 (内部次元は embed_dim のまま、1 ヘッド embed_dim / num_heads 次元)。"""
         n = len(self.trunk.blocks)
         blocks = sorted(set(blocks))
         if not blocks or blocks[0] < 0 or blocks[-1] >= n:
             raise ValueError(f"gca_blocks must be within 0..{n - 1}, got {blocks}")
         d = self.trunk.embed_dim
-        self.gated_cross_attn = nn.ModuleDict({str(i): GatedCrossAttn(d, d) for i in blocks})
+        if d % num_heads:
+            raise ValueError(f"embed_dim {d} is not divisible by gca_heads {num_heads}")
+        self.gated_cross_attn = nn.ModuleDict({str(i): GatedCrossAttn(d, d, num_heads) for i in blocks})
         self.gca_blocks = blocks
 
     def gca_items(self) -> list[tuple[int, nn.Module]]:
@@ -549,6 +552,7 @@ class TinySteerViT(nn.Module):
         gca_mask: bool = False,
         gca_pos: str = "post",
         gca_blocks: str | None = None,
+        gca_heads: int | None = None,
     ):
         """
         gca_mask: True で GCA が text の padding トークンを見ないようにする (key_padding_mask)。
@@ -557,6 +561,7 @@ class TinySteerViT(nn.Module):
                   ViT 系 (vit_tiny / dinov3_vits) のみ。他は常にステージ/ブロックの後。
         gca_blocks: GCA を置くブロック (ViT 系のみ)。None / "all" = 全ブロック、"odd" / "even"、
                   "6-11" のような範囲、"1,3,5" のようなリスト (組み合わせ可: "0,6-11")。
+        gca_heads: GCA のヘッド数 (ViT 系のみ)。None = 4。内部次元は embed_dim のままで、パラメータ数は変わらない。
         旧チェックポイントとの互換のためデフォルトは旧挙動。学習時は train.py のデフォルト (mask あり / pre) を使う。
         """
         super().__init__()
@@ -597,11 +602,13 @@ class TinySteerViT(nn.Module):
                 raise ValueError(f"gca_pos='pre' は ViT 系のみ対応 (vision_encoder={vision_encoder})")
             self.vision_model.gca_pre = True
         self.gca_blocks = gca_blocks
-        if gca_blocks not in (None, "all"):
+        self.gca_heads  = gca_heads
+        if gca_blocks not in (None, "all") or gca_heads not in (None, 4):
             if not isinstance(self.vision_model, _ViTBackbone):
-                raise ValueError(f"gca_blocks は ViT 系のみ対応 (vision_encoder={vision_encoder})")
+                raise ValueError(f"gca_blocks / gca_heads は ViT 系のみ対応 (vision_encoder={vision_encoder})")
             n_blk = len(self.vision_model.trunk.blocks)
-            self.vision_model.set_gca_blocks(parse_gca_blocks(gca_blocks, n_blk))
+            self.vision_model.set_gca_blocks(parse_gca_blocks(gca_blocks or "all", n_blk),
+                                             num_heads=gca_heads or 4)
 
         d_vis                  = self.vision_model.trunk.embed_dim
         self.connector         = nn.Linear(d_text, d_vis)

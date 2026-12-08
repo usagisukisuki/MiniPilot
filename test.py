@@ -626,6 +626,7 @@ def load_tiny(
         gca_mask=train_args.get("gca_mask", False),
         gca_pos=train_args.get("gca_pos", "post"),
         gca_blocks=train_args.get("gca_blocks"),
+        gca_heads=train_args.get("gca_heads"),
     ).to(DEVICE)
     if not hasattr(sv, "img_size"):
         sv.img_size = TINY_VIT_IMG_SIZE
