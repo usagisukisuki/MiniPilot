@@ -74,7 +74,7 @@ def main():
           f"{FLOPS_G[0] / FLOPS_G[1]:.1f}× fewer")
     panel(axs[2], "Pointing accuracy (9-set mean)", pa, lambda v: f"{v:.1f}%",
           f"{pa[1] - pa[0]:+.1f}pt", ymax=max(pa) * 1.27)
-    fig.suptitle("MiniPilot vs. SteerViT", x=0.035, y=0.975, ha="left", fontsize=34, fontweight="bold", color=INK)
+    fig.suptitle("MiniPilot vs. SteerViT", x=0.5, y=0.975, ha="center", fontsize=34, fontweight="bold", color=INK)
     fig.subplots_adjust(left=0.035, right=0.985, top=0.80, bottom=0.11, wspace=0.10)
     fig.savefig(args.out, dpi=100, facecolor=BG)
     print(f"saved: {args.out}")
