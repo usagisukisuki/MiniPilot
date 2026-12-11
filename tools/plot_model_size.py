@@ -40,13 +40,13 @@ def badge(ax, x, y, text):
 
 
 def panel(ax, title, vals, fmt, note, ymax=None):
-    ymax = ymax or max(vals) * 1.32
+    ymax = ymax or max(vals) * 1.13
     w = 0.56
     for i, (v, c) in enumerate(zip(vals, (GRAY, ACCENT))):
         bar(ax, i, v, c, w, ymax)
         ax.text(i, v + ymax * 0.025, fmt(v), ha="center", va="bottom", fontsize=26, fontweight="bold", color=INK)
     badge(ax, 1, vals[1] + ymax * 0.135, note)
-    ax.set_xlim(-0.6, 1.6)
+    ax.set_xlim(-0.45, 1.45)
     ax.set_ylim(0, ymax)
     ax.set_xticks([0, 1], ["SteerViT", "MiniPilot"], fontsize=22, fontweight="bold", color=INK)
     ax.get_xticklabels()[1].set_color(ACCENT_DARK)
@@ -67,15 +67,15 @@ def main():
     args = p.parse_args()
 
     pa = (sum(PA_STEERVIT) / len(PA_STEERVIT), sum(PA_MINIPILOT) / len(PA_MINIPILOT))
-    fig, axs = plt.subplots(1, 3, figsize=(20, 8.6), facecolor=BG)
+    fig, axs = plt.subplots(1, 3, figsize=(20, 7.0), facecolor=BG)
     panel(axs[0], "Parameters", PARAMS_M, lambda v: f"{v:.1f}M",
           f"{PARAMS_M[0] / PARAMS_M[1]:.1f}× smaller")
     panel(axs[1], "FLOPs / image", FLOPS_G, lambda v: f"{v:.1f}G",
           f"{FLOPS_G[0] / FLOPS_G[1]:.1f}× fewer")
     panel(axs[2], "Pointing accuracy (9-set mean)", pa, lambda v: f"{v:.1f}%",
-          f"{pa[1] - pa[0]:+.1f}pt", ymax=100 * 1.32)
+          f"{pa[1] - pa[0]:+.1f}pt", ymax=max(pa) * 1.27)
     fig.suptitle("MiniPilot vs. SteerViT", x=0.035, y=0.975, ha="left", fontsize=34, fontweight="bold", color=INK)
-    fig.subplots_adjust(left=0.035, right=0.985, top=0.80, bottom=0.10, wspace=0.14)
+    fig.subplots_adjust(left=0.035, right=0.985, top=0.80, bottom=0.11, wspace=0.10)
     fig.savefig(args.out, dpi=100, facecolor=BG)
     print(f"saved: {args.out}")
 
