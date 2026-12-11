@@ -724,6 +724,7 @@ MiniPilot/
     precompute_teacher.py # SteerViT teacher cache (--teacher-cache)
     precompute_mask.py    # object-mask coverage cache (--mask-cache)
     eval_by_type.py       # PA / AHP by expression type (spatial, color, short, long, …) vs SteerViT
+    plot_model_size.py    # assets/model_size_comparison.png (size / FLOPs / mean PA vs SteerViT)
   requirements.txt        # requirements
   train.sh                # training (bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset])
   test.sh                 # evaluation on all datasets (bash test.sh <ckpt_path>)
