@@ -14,10 +14,10 @@ CORE (COnditional REtrieval) ベンチマーク (SteerViT 論文 arXiv:2604.0232
   SteerViT     : オリジナルモデル          (24×24 grid, 336px) [--no-steervit で省略可]
 
 使用例:
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth --split val
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth --no-steervit
-  python test.py --ckpt ./ckpts_minilm_l6/best_model.pth --max-samples 500
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth --split val
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth --no-steervit
+  python test.py --ckpt ./result/ckpts_minilm_l6/best_model.pth --max-samples 500
 """
 
 from __future__ import annotations
@@ -454,7 +454,8 @@ def print_model_stats(sv, sv_teacher=None) -> None:
     n_gca    = len(sv.vision_model.gated_cross_attn)
     _print_param_table(f"TinySteerViT ({enc_name} + {vis_name})", [
         (f"text_model ({enc_name}, frozen)",                        sv.text_model),
-        (f"connector  (Linear {d_text}→{d_vis})",                   sv.connector),
+        (f"connector  (Linear {d_text}→{d_vis})" if isinstance(sv.connector, nn.Linear)
+         else f"connector  (MLP {d_text}→{4 * d_vis}→{d_vis})",     sv.connector),
         (f"vision_model.trunk ({vis_name}, frozen)",                sv.vision_model.trunk),
         (f"gated_cross_attn  ({n_gca} × GatedCrossAttn)",          sv.vision_model.gated_cross_attn),
         (f"lin_seg_head (Linear {d_vis}→1)",                        sv.lin_seg_head),
@@ -622,6 +623,12 @@ def load_tiny(
         pretrained_backbone=True,
         text_encoder=text_encoder,
         vision_encoder=vision_encoder,
+        # 旧チェックポイント (キーなし) は旧挙動: mask なし / ブロックの後
+        gca_mask=train_args.get("gca_mask", False),
+        gca_pos=train_args.get("gca_pos", "post"),
+        gca_blocks=train_args.get("gca_blocks"),
+        gca_heads=train_args.get("gca_heads"),
+        connector=train_args.get("connector") or "linear",
     ).to(DEVICE)
     if not hasattr(sv, "img_size"):
         sv.img_size = TINY_VIT_IMG_SIZE
@@ -823,9 +830,12 @@ def main():
     # ── stdout → ファイル + 画面 (Tee) ───────────────────────────────────
     log_path = args.log
     if log_path is None:
+        # デフォルトはチェックポイントと同じ実験ディレクトリの logs/ 以下
         stem     = Path(args.ckpt).stem
         ts       = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_path = f"test_log_{stem}_{ts}.json"
+        log_dir  = Path(args.ckpt).parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = str(log_dir / f"test_log_{stem}_{args.dataset}_{ts}.json")
     txt_log_path = str(Path(log_path).with_suffix(".log"))
     tee = _Tee(txt_log_path)
 

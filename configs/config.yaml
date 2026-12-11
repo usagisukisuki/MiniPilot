@@ -8,6 +8,8 @@ paths:
   coco_root:    "/data2/kato/dataset/coco"
   vg_root:      "/data2/kato/dataset/vg"
   gqa_root:     "/data2/kato/dataset/GQA"
+  dam_root:     "/data2/kato/dataset/dam"
+  mapillary_root: "/data2/kato/dataset/mapillary"
   steervit_ckpt: "./pretrained_weights/steervit_dinov2_base.pth"
 
 # ── Training ─────────────────────────────────────────────────────────────────
@@ -15,7 +17,7 @@ train:
   teacher:               "steervit"   # steervit | bbox | both
   text_encoder:          "distilroberta"  # distilroberta | tinybert-l6 | tinybert-l4 | minilm-l6
   no_pretrained_backbone: false
-  dataset:               "refcoco"    # refcoco | refcoco+ | refcocog | vg | gqa | coco | all
+  dataset:               "refcoco"    # refcoco | refcoco+ | refcocog | vg | gqa | lvis | mapillary | coco | all | steervit
   epochs:                50
   batch_size:            64
   lr:                    3.0e-4
@@ -23,7 +25,7 @@ train:
   num_workers:           8
   max_train:             null
   max_val:               null
-  out:                   "./ckpts_distill"
+  out:                   "./result/ckpts_distill"
   resume:                null
   amp:                   true
   seed:                  42

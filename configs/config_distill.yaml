@@ -23,7 +23,7 @@ train:
   num_workers:           8
   max_train:             null
   max_val:               null
-  out:                   "./ckpts_distill"
+  out:                   "./result/ckpts_distill"
   resume:                null
   amp:                   true
   seed:                  42
