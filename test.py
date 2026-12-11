@@ -454,7 +454,8 @@ def print_model_stats(sv, sv_teacher=None) -> None:
     n_gca    = len(sv.vision_model.gated_cross_attn)
     _print_param_table(f"TinySteerViT ({enc_name} + {vis_name})", [
         (f"text_model ({enc_name}, frozen)",                        sv.text_model),
-        (f"connector  (Linear {d_text}→{d_vis})",                   sv.connector),
+        (f"connector  (Linear {d_text}→{d_vis})" if isinstance(sv.connector, nn.Linear)
+         else f"connector  (MLP {d_text}→{4 * d_vis}→{d_vis})",     sv.connector),
         (f"vision_model.trunk ({vis_name}, frozen)",                sv.vision_model.trunk),
         (f"gated_cross_attn  ({n_gca} × GatedCrossAttn)",          sv.vision_model.gated_cross_attn),
         (f"lin_seg_head (Linear {d_vis}→1)",                        sv.lin_seg_head),
@@ -627,6 +628,7 @@ def load_tiny(
         gca_pos=train_args.get("gca_pos", "post"),
         gca_blocks=train_args.get("gca_blocks"),
         gca_heads=train_args.get("gca_heads"),
+        connector=train_args.get("connector") or "linear",
     ).to(DEVICE)
     if not hasattr(sv, "img_size"):
         sv.img_size = TINY_VIT_IMG_SIZE

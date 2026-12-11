@@ -155,12 +155,14 @@ class RefCOCOLocalDataset(Dataset):
                 "img_path": _resolve_img_path(ref["file_name"], coco_root),
                 "bbox":     [x, y, w, h],
                 "sents":    sents,
+                "ann_id":   ann_id,   # instances.json の annotation id (マスク事前計算用)
             })
 
         if max_samples is not None:
             samples = random.Random(seed).sample(samples, min(max_samples, len(samples)))
 
-        self.samples = samples
+        self.samples        = samples
+        self.instances_path = os.path.join(refcoco_dir, "instances.json")
         tag = os.path.basename(refcoco_dir)
         print(f"[RefCOCOLocalDataset:{tag}:{split}] {len(self.samples):,} サンプル")
 
@@ -463,7 +465,7 @@ class DAMDataset(Dataset):
 
         samples = []
         for img_id in img_ids:
-            for a in data[img_id]:
+            for k, a in enumerate(data[img_id]):
                 x, y, w, h = mask_utils.toBbox(a["mask_rle"]).tolist()
                 if w * h < min_area or w < min_side or h < min_side:
                     continue
@@ -474,13 +476,16 @@ class DAMDataset(Dataset):
                     "img_w":    img_w,
                     "img_h":    img_h,
                     "text":     a["caption"].strip(),
+                    "src":      (img_id, k),   # annotations.json 内の位置 (マスク事前計算用)
                 })
         del data
 
         if max_samples is not None:
             samples = random.Random(seed).sample(samples, min(max_samples, len(samples)))
 
-        self.samples = samples
+        self.samples  = samples
+        self.source   = source
+        self.ann_path = os.path.join(dam_root, source, "annotations.json")
         print(f"[DAMDataset:{source}:{split}] {len(self.samples):,} サンプル")
 
     def __len__(self) -> int:

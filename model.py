@@ -553,6 +553,7 @@ class TinySteerViT(nn.Module):
         gca_pos: str = "post",
         gca_blocks: str | None = None,
         gca_heads: int | None = None,
+        connector: str = "linear",
     ):
         """
         gca_mask: True で GCA が text の padding トークンを見ないようにする (key_padding_mask)。
@@ -562,6 +563,7 @@ class TinySteerViT(nn.Module):
         gca_blocks: GCA を置くブロック (ViT 系のみ)。None / "all" = 全ブロック、"odd" / "even"、
                   "6-11" のような範囲、"1,3,5" のようなリスト (組み合わせ可: "0,6-11")。
         gca_heads: GCA のヘッド数 (ViT 系のみ)。None = 4。内部次元は embed_dim のままで、パラメータ数は変わらない。
+        connector: テキスト特徴を GCA に渡す前の変換。"linear" (旧) / "mlp" (Linear → GELU → Linear、隠れ層 4 × d_vis)。
         旧チェックポイントとの互換のためデフォルトは旧挙動。学習時は train.py のデフォルト (mask あり / pre) を使う。
         """
         super().__init__()
@@ -611,7 +613,16 @@ class TinySteerViT(nn.Module):
                                              num_heads=gca_heads or 4)
 
         d_vis                  = self.vision_model.trunk.embed_dim
-        self.connector         = nn.Linear(d_text, d_vis)
+        self.connector_type    = connector
+        if connector == "linear":
+            self.connector = nn.Linear(d_text, d_vis)
+        elif connector == "mlp":
+            # SteerViT と同じくトークンごとの 2 層 MLP (隠れ層 4 × d_vis)
+            self.connector = nn.Sequential(
+                nn.Linear(d_text, 4 * d_vis), nn.GELU(), nn.Linear(4 * d_vis, d_vis),
+            )
+        else:
+            raise ValueError(f"connector must be 'linear' or 'mlp', got {connector!r}")
         self.lin_seg_head      = nn.Linear(d_vis, 1)
         self.num_img_tokens    = vis_cfg["grid"] ** 2
 
@@ -672,6 +683,35 @@ def bbox_to_patch_dist(
 
     area = (overlap_x * overlap_y).reshape(B, g * g)                       # (B, g*g)
     return area / area.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+
+class MaskCache:
+    """
+    学習データの物体マスクの被覆率 (tools/precompute_mask.py)。教師キャッシュと同じ行番号で引く。
+      mask.dat     (M, grid*grid) float16  各パッチのうちマスクが占める割合
+      mask_idx.npy (N,) int32              行 → mask.dat の行 (-1 = マスクなし)
+    全体を RAM に読む (数百 MB)。
+    """
+
+    def __init__(self, cache_dir: str):
+        import json, os
+        import numpy as np
+        with open(os.path.join(cache_dir, "meta.json"), encoding="utf-8") as f:
+            self.meta = json.load(f)
+        M, g = self.meta["n_masks"], self.meta["grid"]
+        self.grid = g
+        self.mask = torch.from_numpy(np.array(
+            np.memmap(os.path.join(cache_dir, "mask.dat"), dtype="float16", mode="r", shape=(M, g * g))))
+        self.idx = torch.from_numpy(np.load(os.path.join(cache_dir, "mask_idx.npy")).astype(np.int64))
+
+    def get(self, rows, device) -> tuple[torch.Tensor, torch.Tensor]:
+        """(被覆率 (B, grid*grid) float32, マスクあり (B,) bool)。マスクなしの行の被覆率は 0。"""
+        rows = torch.as_tensor(rows, dtype=torch.long).cpu()
+        mi   = self.idx[rows]
+        has  = mi >= 0
+        cov  = self.mask[mi.clamp(min=0)].float()
+        cov[~has] = 0.0
+        return cov.to(device, non_blocking=True), has.to(device, non_blocking=True)
 
 
 # ─── TeacherCache ─────────────────────────────────────────────────────────────
@@ -966,6 +1006,8 @@ class HeatmapSoftCELoss(nn.Module):
         teacher_cache:     "TeacherCache | None" = None,  # 事前計算済みキャッシュ
         mid_sup_blocks:    "list[int] | None" = None,     # 中間層の教師づけをするブロック
         mid_sup_weight:    float          = 0.0,
+        mask_cache:        "MaskCache | None" = None,     # 教師を物体マスクで絞る (キャッシュ使用時のみ)
+        mask_eps:          float          = 0.1,
     ):
         assert teacher_mode in ("steervit", "bbox", "both")
         super().__init__()
@@ -997,6 +1039,15 @@ class HeatmapSoftCELoss(nn.Module):
         # ヒートマップ (logit lens) も最終層と同じ教師ヒートマップに合わせる。学習時のみ (val loss は最終層のみ)。
         self.mid_sup_blocks = sorted(mid_sup_blocks or []) if mid_sup_weight > 0 else []
         self.mid_sup_weight = mid_sup_weight
+
+        # 教師ヒートマップの物体マスクによる絞り込み: q' ∝ q · (被覆率 + eps)。マスクのない行 (VG) は q のまま
+        self.mask_cache = mask_cache
+        self.mask_eps   = mask_eps
+        if mask_cache is not None:
+            if teacher_mode != "steervit" or teacher_cache is None:
+                raise ValueError("mask_cache は teacher_mode='steervit' + teacher_cache のときのみ使える")
+            if mask_cache.grid != grid_size:
+                raise ValueError(f"mask_cache のグリッド ({mask_cache.grid}) が生徒 ({grid_size}) と違う")
         if self.mid_sup_blocks:
             vm = sv.vision_model
             if not hasattr(vm, "capture_blocks"):
@@ -1058,6 +1109,11 @@ class HeatmapSoftCELoss(nn.Module):
                 teacher_soft = self._adapt_steervit(raw_soft)
                 if use_attn:
                     sa_t, ca_t = self.teacher_cache.get_attn(sample_ids, device)
+                if self.mask_cache is not None:
+                    cov, has = self.mask_cache.get(sample_ids, device)
+                    w = torch.where(has.unsqueeze(-1), cov + self.mask_eps, torch.ones_like(cov))
+                    teacher_soft = teacher_soft * w
+                    teacher_soft = teacher_soft / teacher_soft.sum(dim=-1, keepdim=True).clamp(min=1e-8)
                 if self.teacher_mode == "both":
                     assert bboxes is not None, "both モードには bboxes が必要"
                     bbox_soft    = bbox_to_patch_dist(bboxes.to(device), self.grid_size)

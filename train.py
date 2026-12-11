@@ -259,6 +259,8 @@ def parse_args():
                    help="GCA の位置: pre = 各ブロックの self-attn の前 (SteerViT と同じ) / post = ブロックの後 (旧)")
     p.add_argument("--gca-blocks", type=str, default="all",
                    help='GCA を置くブロック (ViT 系のみ): all / odd / even / "6-11" / "1,3,5" / "0,6-11"')
+    p.add_argument("--connector", type=str, default="linear", choices=["linear", "mlp"],
+                   help="テキスト特徴の connector: linear (旧) / mlp (Linear→GELU→Linear、隠れ層 4×d_vis、SteerViT と同じ形)")
     p.add_argument("--gca-heads", type=int, default=4,
                    help="GCA のヘッド数 (ViT 系のみ)。内部次元は embed_dim のまま (パラメータ数は変わらない)")
     p.add_argument("--text-encoder", type=str, default="distilroberta",
@@ -303,6 +305,11 @@ def parse_args():
                    help="事前計算済み教師キャッシュディレクトリ")
     p.add_argument("--teacher-cache-ram", action=argparse.BooleanOptionalAction, default=None,
                    help="教師キャッシュを RAM に読み込む (HDD のランダム読み対策)。未指定なら --attn-distil 時のみ有効")
+    p.add_argument("--mask-cache", type=str, default=None,
+                   help="物体マスクの被覆率キャッシュ (tools/precompute_mask.py)。教師を q·(被覆率+eps) で絞る。"
+                        "--teacher steervit + --teacher-cache が必要。val loss は絞らない教師で計算する")
+    p.add_argument("--mask-eps", type=float, default=0.1,
+                   help="--mask-cache でマスク外のパッチに残す重み")
 
     # 優先順位: CLI引数 > config.yaml > ハードコードデフォルト
     p.set_defaults(**cfg_defaults)
@@ -411,10 +418,11 @@ def main():
         gca_pos=args.gca_pos,
         gca_blocks=args.gca_blocks,
         gca_heads=args.gca_heads,
+        connector=args.connector,
     ).to(DEVICE)
     gca_blk = getattr(sv.vision_model, "gca_blocks", None)
     logger.info(f"  GCA: padding mask={args.gca_mask}  position={args.gca_pos}  blocks={gca_blk}  "
-                f"heads={args.gca_heads}")
+                f"heads={args.gca_heads}  connector={args.connector}")
 
     for name, param in sv.named_parameters():
         param.requires_grad_(
@@ -490,6 +498,18 @@ def main():
             raise ValueError(f"teacher cache が学習データと一致しない: cache n={meta['n_samples']} "
                              f"dataset={meta.get('dataset')} / 学習 n={n_rows} dataset={args.dataset}")
         logger.info(f"  teacher cache 行数一致: {n_rows:,} (文単位)")
+
+    mask_cache = None
+    if args.mask_cache:
+        from model import MaskCache
+        if not use_cache:
+            raise ValueError("--mask-cache には --teacher-cache が必要")
+        mask_cache = MaskCache(args.mask_cache)
+        mmeta = mask_cache.meta
+        if mmeta["n_rows"] != teacher_cache.meta["n_samples"] or mmeta["sub_rows"] != teacher_cache.meta.get("sub_rows"):
+            raise ValueError(f"mask cache が teacher cache と一致しない: {mmeta['n_rows']} / {mmeta['sub_rows']}")
+        logger.info(f"MaskCache: {args.mask_cache}  masks={mmeta['n_masks']:,}  "
+                    f"マスクあり行={int((mask_cache.idx >= 0).sum()):,}/{mmeta['n_rows']:,}  eps={args.mask_eps}")
     if args.vg_per_epoch or args.augment:
         logger.info(f"VG 上限/epoch: {args.vg_per_epoch}  augment: {args.augment}  "
                     f"→ train {len(train_loader.sampler):,} サンプル/epoch")
@@ -525,6 +545,8 @@ def main():
         mid_sup_blocks=parse_gca_blocks(args.mid_sup_blocks, len(sv.vision_model.trunk.blocks))
                        if args.mid_sup_blocks else None,
         mid_sup_weight=args.mid_sup_weight,
+        mask_cache=mask_cache,
+        mask_eps=args.mask_eps,
     ).to(DEVICE)
     if heatmap_crit.mid_sup_blocks:
         logger.info(f"  中間層の教師づけ: blocks={heatmap_crit.mid_sup_blocks}  weight={args.mid_sup_weight}")
