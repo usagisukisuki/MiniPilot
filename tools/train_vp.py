@@ -30,6 +30,7 @@ import time
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -62,6 +63,7 @@ def patch_masks(boxes: np.ndarray, off: np.ndarray, grid: int) -> tuple[np.ndarr
 class VPCache:
     def __init__(self, root: str, split: str):
         d = os.path.join(root, split)
+        self.root = d
         self.meta = json.load(open(os.path.join(root, "meta.json")))
         self.grid = self.meta["grid"]
         r = np.load(os.path.join(d, "refs.npz"))
@@ -94,11 +96,33 @@ class VPCache:
 
 class VPDataset(Dataset):
     """(target 画像, 参照画像, 参照 bbox (相対 xyxy), 教師分布, target index)。
-    fixed_ref=True なら target ごとに参照を固定する (val)。学習時は参照を 1/2 の確率で左右反転する。"""
+    fixed_ref=True なら target ごとに参照を固定する (val)。学習時は参照を 1/2 の確率で左右反転する。
+    ref_mode: "full" = 参照画像の全体 (224px) + 画像内の bbox
+              "crop" = tools/build_vp_crops.py の切り出し (ref_size px) + 切り出し内の bbox
+              "crop_sq" = 同 --square (縦横比を保った正方形の切り出し)"""
 
-    def __init__(self, cache: VPCache, img_size: int = 224, fixed_ref: bool = False, seed: int = 0):
+    def __init__(self, cache: VPCache, img_size: int = 224, fixed_ref: bool = False, seed: int = 0,
+                 ref_mode: str = "full", ref_size: int = 112):
         self.c, self.fixed, self.seed = cache, fixed_ref, seed
         self.tf = D._full_img_transform(img_size)
+        self.ref_mode = ref_mode
+        self.ref_tf = D._full_img_transform(ref_size)
+        if ref_mode in ("crop", "crop_sq"):
+            sq = "_sq" if ref_mode == "crop_sq" else ""
+            self.crop_dir = os.path.join(cache.root, "crops" + sq)
+            self.crop_box = np.load(os.path.join(cache.root, f"crop_box{sq}.npy"))
+        elif ref_mode != "full":
+            raise ValueError(f"ref_mode must be 'full', 'crop' or 'crop_sq', got {ref_mode!r}")
+
+    def load_ref(self, j: int) -> tuple:
+        """参照 j → (PIL 画像, 相対 xyxy の bbox (Tensor))。"""
+        if self.ref_mode != "full":
+            ref = Image.open(os.path.join(self.crop_dir, str(j // 1000), f"{j}.jpg")).convert("RGB")
+            return ref, torch.from_numpy(self.crop_box[j].copy())
+        ref, (W, H) = D._load_rgb(self.c.img_path[int(self.c.ref_img[j])])
+        x1, y1, x2, y2 = self.c.ref_bbox[j]
+        return ref, torch.tensor([max(0.0, x1) / W, max(0.0, y1) / H, min(W, x2) / W, min(H, y2) / H],
+                                 dtype=torch.float32)
 
     def __len__(self):
         return len(self.c.t_img)
@@ -116,10 +140,8 @@ class VPDataset(Dataset):
         dist = cov / cov.sum().clamp(min=1e-8)
         rng = self._rng(i)
         j = self.c.pick_ref(i, rng)
-        ref, (W, H) = D._load_rgb(self.c.img_path[int(self.c.ref_img[j])])
-        x1, y1, x2, y2 = self.c.ref_bbox[j]
-        box = torch.tensor([max(0.0, x1) / W, max(0.0, y1) / H, min(W, x2) / W, min(H, y2) / H], dtype=torch.float32)
-        ref = self.tf(ref)
+        ref, box = self.load_ref(j)
+        ref = self.ref_tf(ref)
         if not self.fixed and rng.random() < 0.5:
             ref = ref.flip(-1)
             box = torch.stack([1 - box[2], box[1], 1 - box[0], box[3]])
@@ -215,6 +237,9 @@ def main():
     p.add_argument("--d-vpe", type=int, default=512, help="SAVPE の出力次元")
     p.add_argument("--savpe-c3", type=int, default=256, help="SAVPE の中間チャネル数")
     p.add_argument("--ref-blocks", default="3,7,11", help="SAVPE に入れる DINOv3 のブロック (参照画像側)")
+    p.add_argument("--ref-mode", choices=["full", "crop", "crop_sq"], default="full",
+                   help="full = 参照画像の全体 / crop = bbox の切り出し (tools/build_vp_crops.py)")
+    p.add_argument("--ref-size", type=int, default=None, help="参照の入力解像度 (既定: full 224 / crop 112)")
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
@@ -223,6 +248,8 @@ def main():
     p.add_argument("--text-baseline", action="store_true", help="同じ val を MiniPilot のテキスト (カテゴリ名) で評価")
     p.add_argument("--resume", default=None, help="評価・再開するチェックポイント")
     args = p.parse_args()
+    if args.ref_size is None:
+        args.ref_size = 224 if args.ref_mode == "full" else 112
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -238,8 +265,8 @@ def main():
     if args.img_cache:
         D.set_image_cache(args.img_cache)
     tr_cache, va_cache = VPCache(args.vp_cache, "train"), VPCache(args.vp_cache, "val")
-    tr_ds = VPDataset(tr_cache)
-    va_ds = VPDataset(va_cache, fixed_ref=True, seed=0)
+    tr_ds = VPDataset(tr_cache, ref_mode=args.ref_mode, ref_size=args.ref_size)
+    va_ds = VPDataset(va_cache, fixed_ref=True, seed=0, ref_mode=args.ref_mode, ref_size=args.ref_size)
     if args.max_train:
         tr_ds = torch.utils.data.Subset(tr_ds, list(range(args.max_train)))
     tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers,

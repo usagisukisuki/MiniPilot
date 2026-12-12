@@ -783,14 +783,18 @@ class VisualPromptPilot(nn.Module):
         finally:
             vm.capture_blocks = saved
             vm.captured = {}
-        npt, B, g = vm.trunk.num_prefix_tokens, ref_images.shape[0], self.grid
+        npt, B, g = vm.trunk.num_prefix_tokens, ref_images.shape[0], self.ref_grid(ref_images)
         return out[:, npt:], [c[:, npt:].transpose(1, 2).reshape(B, self.d_vis, g, g) for c in caps]
+
+    def ref_grid(self, ref_images: torch.Tensor) -> int:
+        """参照画像のパッチグリッド (参照は対象と違う解像度でもよい。例: 112px の切り出し → 7)。"""
+        return ref_images.shape[-1] // self.base.vision_model.trunk.patch_embed.patch_size[0]
 
     def encode_prompt(self, ref_images: torch.Tensor, ref_boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """参照画像 (B, 3, S, S) + 相対 xyxy bbox (B, 4) → GCA の (key/value (B, M, d), key_padding_mask (B, M))。
         key_padding_mask は True = 使わない (bbox 外のパッチ)。null トークンは常に使う。"""
         B = ref_images.shape[0]
-        vp = box_to_patch_mask(ref_boxes.float(), self.grid)                  # (B, g, g) bool
+        vp = box_to_patch_mask(ref_boxes.float(), self.ref_grid(ref_images))  # (B, g, g) bool
         last, blocks = self.ref_features(ref_images)
         if self.encoder == "savpe":
             vpe = self.savpe(blocks, vp.unsqueeze(1))[:, 0]                   # (B, d_vpe)

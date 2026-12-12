@@ -65,7 +65,8 @@ def main():
 
     D.set_image_cache(args.img_cache)
     c = VPCache(args.vp_cache, "val")
-    ds = VPDataset(c, fixed_ref=True, seed=0)          # 評価と同じ参照
+    ds = VPDataset(c, fixed_ref=True, seed=0, ref_mode=getattr(a, "ref_mode", "full"),
+                   ref_size=getattr(a, "ref_size", 224))          # 評価と同じ参照
     grid = c.grid
     idx = random.Random(args.seed).sample(range(len(ds)), args.n)
 
@@ -98,8 +99,8 @@ def main():
             ref_img = Image.open(c.img_path[int(c.ref_img[j])]).convert("RGB")
             W, H = ref_img.size
             ax[0].imshow(ref_img)
-            x1, y1, x2, y2 = box
-            ax[0].add_patch(plt.Rectangle((x1 * W, y1 * H), (x2 - x1) * W, (y2 - y1) * H,
+            x1, y1, x2, y2 = c.ref_bbox[j]                  # 元画像のピクセル (crop モードでも全体に描く)
+            ax[0].add_patch(plt.Rectangle((x1, y1), x2 - x1, y2 - y1,
                                           fill=False, ec="yellow", lw=2.5))
             ax[0].set_title(f"reference (prompt): {name}", fontsize=11)
             ax[0].axis("off")
