@@ -293,11 +293,12 @@ class _ViTBackbone(nn.Module):
         self.gated_cross_attn = nn.ModuleDict({str(i): GatedCrossAttn(d, d, num_heads) for i in blocks})
         self.gca_blocks = blocks
 
-    def gca_items(self) -> list[tuple[int, nn.Module]]:
-        """(ブロック番号, GatedCrossAttn) のリスト。"""
-        if isinstance(self.gated_cross_attn, nn.ModuleDict):
-            return [(int(k), m) for k, m in self.gated_cross_attn.items()]
-        return list(enumerate(self.gated_cross_attn))
+    def gca_items(self, gcas: nn.Module | None = None) -> list[tuple[int, nn.Module]]:
+        """(ブロック番号, GatedCrossAttn) のリスト。gcas を渡すとその GCA の組 (同じ形式) を使う。"""
+        gcas = self.gated_cross_attn if gcas is None else gcas
+        if isinstance(gcas, nn.ModuleDict):
+            return [(int(k), m) for k, m in gcas.items()]
+        return list(enumerate(gcas))
 
     def forward(
         self,
@@ -305,7 +306,9 @@ class _ViTBackbone(nn.Module):
         text_feats: torch.Tensor,
         attn_mask=None,
         return_attn: bool = False,
+        gcas: nn.Module | None = None,
     ) -> torch.Tensor | tuple:
+        """gcas: 使う GCA の組 (None = self.gated_cross_attn)。visual prompt 用の別の GCA を差し込むのに使う。"""
         t = self.trunk
         x = t.patch_embed(x)
         pos_out = t._pos_embed(x)
@@ -337,7 +340,7 @@ class _ViTBackbone(nn.Module):
                 return x
             return ca(x, text_feats, key_padding_mask=attn_mask)
 
-        gca_of = dict(self.gca_items())
+        gca_of = dict(self.gca_items(gcas))
         self.captured = {}
         for bi, block in enumerate(t.blocks):
             ca = gca_of.get(bi)
@@ -654,7 +657,169 @@ class TinySteerViT(nn.Module):
         return self.vision_model(images, text_feats, attn_mask=pad_mask, return_attn=return_attn)
 
 
-# ─── Bbox → patch distribution ───────────────────────────────────────────────
+# ─── Visual prompt (SAVPE) ────────────────────────────────────────────────────
+class _ConvBNAct(nn.Sequential):
+    """Conv2d (bias なし) → BatchNorm → SiLU (ultralytics の Conv と同じ)。"""
+
+    def __init__(self, c1: int, c2: int, k: int = 1):
+        super().__init__(nn.Conv2d(c1, c2, k, padding=k // 2, bias=False), nn.BatchNorm2d(c2), nn.SiLU())
+
+
+class SAVPE(nn.Module):
+    """
+    Spatial-Aware Visual Prompt Embedding (YOLOE, Wang et al. 2025) の構造をそのまま移したもの。重みはフルスクラッチ。
+    YOLOE では解像度の違う 3 段の特徴を受けて小さい段を upsample するが、ここでは DINOv3 の 3 ブロックの出力
+    (全て 14×14) を使うので upsample はない。
+
+      意味の枝   cv1 → cv3 : 特徴 → embed 次元 (c グループに分ける)
+      活性の枝   cv2 → cv4 → (+ プロンプトマスク cv5) → cv6 : グループごとの空間の重み (マスク内で softmax)
+      出力       グループごとにマスク内の意味特徴を重み付き和 → 連結 → L2 正規化   (B, Q, embed)
+    """
+
+    def __init__(self, ch: list[int], c3: int, embed: int, c: int = 16):
+        super().__init__()
+        if embed % c:
+            raise ValueError(f"embed {embed} は c {c} で割り切れる必要がある")
+        n = len(ch)
+        self.cv1 = nn.ModuleList(nn.Sequential(_ConvBNAct(x, c3, 3), _ConvBNAct(c3, c3, 3)) for x in ch)
+        self.cv2 = nn.ModuleList(_ConvBNAct(x, c3, 1) for x in ch)
+        self.c = c
+        self.cv3 = nn.Conv2d(n * c3, embed, 1)
+        self.cv4 = nn.Conv2d(n * c3, c, 3, padding=1)
+        self.cv5 = nn.Conv2d(1, c, 3, padding=1)
+        self.cv6 = nn.Sequential(_ConvBNAct(2 * c, c, 3), nn.Conv2d(c, c, 3, padding=1))
+
+    def forward(self, x: list[torch.Tensor], vp: torch.Tensor) -> torch.Tensor:
+        """x: [(B, ch_i, H, W)]、vp: (B, Q, H, W) の 0/1 マスク → (B, Q, embed)。"""
+        y = self.cv4(torch.cat([m(xi) for m, xi in zip(self.cv2, x)], dim=1))
+        x = self.cv3(torch.cat([m(xi) for m, xi in zip(self.cv1, x)], dim=1))
+        B, C, H, W = x.shape
+        Q = vp.shape[1]
+        x = x.view(B, C, -1)
+        y = y.reshape(B, 1, self.c, H, W).expand(-1, Q, -1, -1, -1).reshape(B * Q, self.c, H, W)
+        vp = vp.to(y.dtype).reshape(B * Q, 1, H, W)
+        y = self.cv6(torch.cat((y, self.cv5(vp)), dim=1))
+        y = y.reshape(B, Q, self.c, -1).float()
+        vp = vp.reshape(B, Q, 1, -1)
+        score = y.masked_fill(vp == 0, torch.finfo(y.dtype).min).softmax(dim=-1).to(x.dtype)
+        agg = score.transpose(-2, -3) @ x.reshape(B, self.c, C // self.c, -1).transpose(-1, -2)
+        return F.normalize(agg.transpose(-2, -3).reshape(B, Q, -1).float(), dim=-1, p=2)
+
+
+def box_to_patch_mask(boxes: torch.Tensor, grid: int, min_frac: float = 0.25) -> torch.Tensor:
+    """相対 xyxy の bbox (B, 4) → プロンプトマスク (B, grid, grid)。
+    bbox が min_frac 以上を覆うパッチと、bbox の中心を含むパッチを 1 にする (小さい物体でも最低 1 パッチ)。"""
+    t = torch.arange(grid, device=boxes.device, dtype=boxes.dtype)
+    p1, p2 = t / grid, (t + 1) / grid
+    x1, y1, x2, y2 = (boxes[:, i].view(-1, 1) for i in range(4))
+    ox = (torch.minimum(x2, p2) - torch.maximum(x1, p1)).clamp(min=0) * grid
+    oy = (torch.minimum(y2, p2) - torch.maximum(y1, p1)).clamp(min=0) * grid
+    m = (oy[:, :, None] * ox[:, None, :]) >= min_frac
+    cx = ((x1 + x2) / 2 * grid).long().clamp(0, grid - 1).view(-1)
+    cy = ((y1 + y2) / 2 * grid).long().clamp(0, grid - 1).view(-1)
+    m[torch.arange(len(boxes), device=boxes.device), cy, cx] = True
+    return m
+
+
+class VisualPromptPilot(nn.Module):
+    """
+    visual prompt 版 MiniPilot: 参照画像の bbox で示した物体と同じカテゴリの物体を、別画像のヒートマップで示す。
+
+    参照画像は凍結した DINOv3 (本体と同じ trunk、GCA なし) に通す。プロンプトのエンコーダは 2 種類:
+      encoder="region" (既定): bbox 内のパッチ特徴 (最終層、final norm 後) をそのまま GCA の key/value にする
+                     (可変長、bbox 外は key_padding_mask)。テキストの「単語トークン列 → connector → GCA」と同じ形。
+                     vp_connector はトークンごとの 2 層 MLP (テキストの MLP connector と同じ形)。
+      encoder="savpe": ref_blocks の出力 + bbox マスク → SAVPE (YOLOE と同じ構造、フルスクラッチ) → d_vpe 次元の
+                     1 ベクトル → vp_connector (2 層 MLP) で n_tokens 個のトークンにする。
+
+    共通で学習するもの (base は全体を凍結):
+      vp_null      : n_null 個の学習するトークン。プロンプトのトークンと一緒に key/value に入れる
+                     (テキストの [CLS]/[SEP] のような「プロンプトに似ていないパッチ」の行き先)。
+      vp_gca       : テキスト用とは別の GCA (同じブロック・ヘッド数)。base の GCA の重みで初期化する。
+      vp_seg_head  : base の lin_seg_head で初期化した別のヘッド。
+    """
+
+    def __init__(self, base: "TinySteerViT", encoder: str = "region", d_vpe: int = 512, n_tokens: int = 4,
+                 n_null: int = 4, ref_blocks: tuple[int, ...] = (3, 7, 11), savpe_c3: int = 256,
+                 init_from_base: bool = True):
+        import copy
+        super().__init__()
+        if encoder not in ("region", "savpe"):
+            raise ValueError(f"encoder must be 'region' or 'savpe', got {encoder!r}")
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        vm = base.vision_model
+        d = vm.trunk.embed_dim
+        self.encoder = encoder
+        self.d_vis, self.n_tokens, self.n_null, self.d_vpe = d, n_tokens, n_null, d_vpe
+        self.ref_blocks = tuple(ref_blocks)
+        self.grid = base.grid_size
+        if encoder == "savpe":
+            self.savpe = SAVPE([d] * len(self.ref_blocks), savpe_c3, d_vpe)
+            self.vp_connector = nn.Sequential(nn.Linear(d_vpe, 4 * d), nn.GELU(), nn.Linear(4 * d, n_tokens * d))
+        else:
+            self.vp_connector = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+        self.vp_null = nn.Parameter(torch.randn(n_null, d) * 0.02)
+        self.vp_gca = copy.deepcopy(vm.gated_cross_attn)
+        self.vp_seg_head = copy.deepcopy(base.lin_seg_head)
+        if not init_from_base:
+            for m in self.vp_gca.modules():
+                if isinstance(m, GatedCrossAttn):
+                    m.gate.data.zero_()
+        for p in list(self.vp_gca.parameters()) + list(self.vp_seg_head.parameters()):
+            p.requires_grad_(True)
+
+    @torch.no_grad()
+    def ref_features(self, ref_images: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """参照画像 → (最終層のパッチ特徴 (B, grid*grid, d), ref_blocks の出力 [(B, d, grid, grid)])。
+        凍結した DINOv3 を GCA なしで通す。"""
+        vm = self.base.vision_model
+        saved = vm.capture_blocks
+        vm.capture_blocks = self.ref_blocks if self.encoder == "savpe" else ()
+        try:
+            out = vm(ref_images, None, gcas=nn.ModuleDict())
+            caps = [vm.captured[b] for b in vm.capture_blocks]
+        finally:
+            vm.capture_blocks = saved
+            vm.captured = {}
+        npt, B, g = vm.trunk.num_prefix_tokens, ref_images.shape[0], self.grid
+        return out[:, npt:], [c[:, npt:].transpose(1, 2).reshape(B, self.d_vis, g, g) for c in caps]
+
+    def encode_prompt(self, ref_images: torch.Tensor, ref_boxes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """参照画像 (B, 3, S, S) + 相対 xyxy bbox (B, 4) → GCA の (key/value (B, M, d), key_padding_mask (B, M))。
+        key_padding_mask は True = 使わない (bbox 外のパッチ)。null トークンは常に使う。"""
+        B = ref_images.shape[0]
+        vp = box_to_patch_mask(ref_boxes.float(), self.grid)                  # (B, g, g) bool
+        last, blocks = self.ref_features(ref_images)
+        if self.encoder == "savpe":
+            vpe = self.savpe(blocks, vp.unsqueeze(1))[:, 0]                   # (B, d_vpe)
+            tok = self.vp_connector(vpe).view(B, self.n_tokens, self.d_vis)
+            pad = torch.zeros(B, self.n_tokens, dtype=torch.bool, device=tok.device)
+        else:
+            tok = self.vp_connector(last)                                     # (B, g*g, d)
+            pad = ~vp.view(B, -1)
+        null = self.vp_null.unsqueeze(0).expand(B, -1, -1).to(tok.dtype)
+        pad_null = torch.zeros(B, self.n_null, dtype=torch.bool, device=tok.device)
+        return torch.cat([tok, null], dim=1), torch.cat([pad, pad_null], dim=1)
+
+    def forward(self, images: torch.Tensor, ref_images: torch.Tensor | None = None,
+                ref_boxes: torch.Tensor | None = None, prompt: tuple | None = None) -> torch.Tensor:
+        """→ パッチの logits (B, grid*grid)。prompt (encode_prompt の戻り値) を渡すと参照のエンコードを省く。"""
+        kv, pad = self.encode_prompt(ref_images, ref_boxes) if prompt is None else prompt
+        vm = self.base.vision_model
+        feats = vm(images, kv, attn_mask=pad, gcas=self.vp_gca)
+        return self.vp_seg_head(feats[:, vm.trunk.num_prefix_tokens:, :]).squeeze(-1)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.base.eval()          # 凍結部分は常に eval
+        return self
+
+    def trainable_state_dict(self) -> dict:
+        return {k: v for k, v in self.state_dict().items() if not k.startswith("base.")}
+
+
 def bbox_to_patch_dist(
     bboxes:    torch.Tensor,   # (B, 4) [x1, y1, x2, y2] in [0, 1]
     grid_size: int,

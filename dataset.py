@@ -682,6 +682,10 @@ _DATASET_BUILDERS = {
     "gqa": lambda split, kw: GQASceneGraphDataset(split=split, **kw),
     "lvis": lambda split, kw: DAMDataset(source="LVIS", split=split, **kw),
     "mapillary": lambda split, kw: DAMDataset(source="Mapillary", split=split, **kw),
+    # COCO 2017 (visual prompt の学習・評価用。train=train2017 / val=val2017)
+    "coco": lambda split, kw: COCODetDataset(
+        ann_file=os.path.join(COCO_ROOT, f"annotations/instances_{'train' if split == 'train' else 'val'}2017.json"),
+        image_dir=os.path.join(COCO_ROOT, f"{'train' if split == 'train' else 'val'}2017"), **kw),
 }
 
 # 複数データセットを束ねるプリセット
