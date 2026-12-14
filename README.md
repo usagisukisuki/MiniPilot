@@ -94,6 +94,24 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 - SteerViT was evaluated with `test.py` (without `--no-steervit`); logs are in `result/steervit_original/logs/test_output_steervit_*.txt`.
 - **MiniPilot** reaches a higher mean PA (81.0 vs 79.1) and AHP (73.4 vs 72.3) than SteerViT with 10.7% of the parameters and 7.9% of the FLOPs.
 
+### Visual prompt (bbox in another image)
+
+Instead of text, the prompt is a box around an object in another image, and the target is every object of that category (`tools/train_vp.py --eval-only`, best-val-loss checkpoint). MiniPilot stays frozen; only the visual-prompt GCA set and seg head are trained (5.6M parameters). Setup and commands are in [Visual prompt](#visual-prompt-toolstrain_vppy).
+
+| Model | Train data | COCO PA | COCO AHP | LVIS PA | LVIS AHP | Mapillary PA | Mapillary AHP |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | — | **85.7** | 77.4 | — | — | — | — |
+| region, full 224px reference | COCO, 20 ep | 82.4 | 79.9 | — | — | — | — |
+| region, 112px crop | COCO, 20 ep | 84.1 | 81.5 | — | — | — | — |
+| region, 112px square crop | COCO, 20 ep | 83.8 | **81.5** | — | — | — | — |
+| **region, 112px crop** | COCO + LVIS + Mapillary, 10 ep | 83.2 | 79.7 | **75.1** | **71.8** | **67.0** | **68.3** |
+
+- Val sets: COCO val2017 (80 categories, 12,478 targets), LVIS v1 val on val2017 images (1,203 categories, 11,214), Mapillary Vistas v2.0 validation thing classes (70 categories, 7,868). Each target has one fixed reference box from a different image.
+- AHP is the heatmap mass on patches that overlap any GT box of the category. The 112px crop and the square crop tie at 81.5 (81.45 vs 81.54).
+- On COCO, the text prompt gives the highest PA, but every visual-prompt model has a higher AHP (+2.3–4.1pt). The likely reason is that the visual-prompt models are trained to cover every instance of the category, while MiniPilot was trained to point at one referred object.
+- Cutting the reference box out at 112px instead of using the whole 224px image raises COCO PA / AHP by +1.7 / +1.6pt.
+- Training on COCO + LVIS + Mapillary adds 1,203 + 70 categories but costs 0.9 PA / 1.8 AHP on COCO compared with COCO-only training, for a similar number of steps. In the mixed run, PA stays flat after epoch 7 and only AHP keeps rising.
+
 ---
 
 ## Architecture
@@ -429,17 +447,7 @@ python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
 
 With several caches, `--vp-cache` takes a comma-separated list. Their train sets are concatenated, each val set is evaluated separately, and `best_model.pth` is chosen by the mean of the val losses. On `--resume`, `history.json` keeps the earlier epochs and the optimizer state is restored, if the checkpoint has one.
 
-### Results (val, PA / AHP %)
-
-| Model | Train data | COCO val2017 | LVIS val | Mapillary val |
-|---|---|---|---|---|
-| MiniPilot, text prompt (category name) | — | 85.7 / 77.4 | — | — |
-| region, full 224px reference | COCO, 20 ep | 82.4 / 79.9 | — | — |
-| region, 112px crop | COCO, 20 ep (best: ep 16) | **84.1 / 81.5** | — | — |
-| region, 112px square crop (`crop_sq`) | COCO, 20 ep | 83.8 / 81.5 | — | — |
-| region, 112px crop | COCO + LVIS + Mapillary, 10 ep | 83.2 / 79.7 | 75.1 / 71.8 | 67.0 / 68.3 |
-
-The mixed model covers 1,203 + 70 more categories but ends 0.9 PA / 1.8 AHP below the COCO-only model on COCO val2017. Both runs take a similar number of steps. In the mixed run, PA stays flat after epoch 7 and only AHP keeps rising. `tools/vis_vp.py` draws sample heatmaps (see `analysis/vp_crop112/`).
+The results are in [Result → Visual prompt](#visual-prompt-bbox-in-another-image). `tools/vis_vp.py` draws sample heatmaps (see `analysis/vp_crop112/`).
 
 ---
 
