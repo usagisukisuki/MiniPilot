@@ -16,6 +16,8 @@ train_vp.py - visual prompt 版 MiniPilot (model.VisualPromptPilot) の学習と
       --vp-cache /data2/kato/dataset/vp_cache_coco --img-cache /data2/kato/dataset/img_cache_224 \\
       --out ./result/ckpts_vp_region
   評価だけ: --eval-only --resume <ckpt>
+  複数のキャッシュ: --vp-cache a,b,c (train はつなげて学習、val はキャッシュごとに評価し、
+                    best_model は各キャッシュの val loss の平均で選ぶ)
 """
 from __future__ import annotations
 
@@ -78,6 +80,9 @@ class VPCache:
         self.paths = json.load(open(os.path.join(d, "target_paths.json")))
         # ref の画像は必ずどれかの target の画像でもある (ref を持つ (画像, カテゴリ) は target になる)
         self.img_path = {int(i): p for i, p in zip(self.t_img, self.paths)}
+        rp = os.path.join(d, "ref_paths.json")
+        if os.path.exists(rp):
+            self.img_path.update({int(k): v for k, v in json.load(open(rp)).items()})
         self.refs_of_cat: dict[int, np.ndarray] = {}
         order = np.argsort(self.ref_cat, kind="stable")
         cats, starts = np.unique(self.ref_cat[order], return_index=True)
@@ -223,7 +228,7 @@ def build_model(args) -> VisualPromptPilot:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--base-ckpt", default="./result/ckpts_minipilot_steervit_distill_gcafix_deep6_h8_mlp_mask/best_model.pth")
-    p.add_argument("--vp-cache", default="/data2/kato/dataset/vp_cache_coco")
+    p.add_argument("--vp-cache", default="/data2/kato/dataset/vp_cache_coco", help="カンマ区切りで複数可")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
     p.add_argument("--out", default="./result/ckpts_vp_yoloe")
     p.add_argument("--epochs", type=int, default=20)
@@ -264,21 +269,41 @@ def main():
 
     if args.img_cache:
         D.set_image_cache(args.img_cache)
-    tr_cache, va_cache = VPCache(args.vp_cache, "train"), VPCache(args.vp_cache, "val")
-    tr_ds = VPDataset(tr_cache, ref_mode=args.ref_mode, ref_size=args.ref_size)
-    va_ds = VPDataset(va_cache, fixed_ref=True, seed=0, ref_mode=args.ref_mode, ref_size=args.ref_size)
+    roots = [r for r in args.vp_cache.split(",") if r]
+    names = [os.path.basename(r.rstrip("/")).replace("vp_cache_", "") for r in roots]
+    tr_ds = torch.utils.data.ConcatDataset(
+        [VPDataset(VPCache(r, "train"), ref_mode=args.ref_mode, ref_size=args.ref_size) for r in roots])
     if args.max_train:
-        tr_ds = torch.utils.data.Subset(tr_ds, list(range(args.max_train)))
+        tr_ds = torch.utils.data.Subset(tr_ds, random.Random(0).sample(range(len(tr_ds)), args.max_train))
     tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers,
                            pin_memory=True, drop_last=True, persistent_workers=False)
-    va_loader = DataLoader(va_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
-                           pin_memory=True)
-    metrics = VPMetrics(va_cache)
+    vals = []   # (name, cache, loader, metrics)
+    for name, r in zip(names, roots):
+        vc = VPCache(r, "val")
+        vd = VPDataset(vc, fixed_ref=True, seed=0, ref_mode=args.ref_mode, ref_size=args.ref_size)
+        vals.append((name, vc, DataLoader(vd, batch_size=args.batch_size, shuffle=False,
+                                          num_workers=args.num_workers, pin_memory=True), VPMetrics(vc)))
+
+    def eval_all(fn) -> dict:
+        """キャッシュごとに評価する。loss は各キャッシュの平均 (best_model の選択に使う)。"""
+        res = {name: fn(vc, vl, vm) for name, vc, vl, vm in vals}
+        return {"loss": float(np.mean([r["loss"] for r in res.values()])), "per_source": res}
+
+    def fmt(r) -> str:
+        return "  ".join(f"{k}: loss={v['loss']:.4f} PA={v['pa']:.2f} AHP={v['ahp']:.2f}"
+                         for k, v in r["per_source"].items())
+
+    def dump(prefix):
+        for name, _, _, vm in vals:
+            json.dump({**res["per_source"][name], "per_sample": vm.per_sample()},
+                      open(os.path.join(args.out, "logs", f"{prefix}_{name}.json"), "w"))
 
     model = build_model(args)
     params = [q for q in model.parameters() if q.requires_grad]
     log(f"Args: {json.dumps(vars(args))}")
-    log(f"train targets={len(tr_ds):,}  val targets={len(va_ds):,}  trainable={sum(q.numel() for q in params):,}")
+    log(f"train targets={len(tr_ds):,} ({', '.join(f'{n}={len(d):,}' for n, d in zip(names, tr_ds.datasets)) if hasattr(tr_ds, 'datasets') else ''})  "
+        f"val targets={', '.join(f'{n}={len(vl.dataset):,}' for n, _, vl, _ in vals)}  "
+        f"trainable={sum(q.numel() for q in params):,}")
 
     start_epoch, best = 1, math.inf
     if args.resume:
@@ -287,18 +312,13 @@ def main():
         start_epoch, best = ck.get("epoch", 0) + 1, ck.get("best_val", math.inf)
         log(f"resume: {args.resume} (epoch {ck.get('epoch')})")
 
-    if args.text_baseline:
-        r = evaluate_text(model.base, va_loader, va_cache, metrics)
-        log(f"[text baseline] val loss={r['loss']:.4f}  PA={r['pa']:.2f}  AHP={r['ahp']:.2f}  n={r['n']}")
-        json.dump({**r, "per_sample": metrics.per_sample()},
-                  open(os.path.join(args.out, "logs", "eval_text.json"), "w"))
-        return
-
-    if args.eval_only:
-        r = evaluate(model, va_loader, metrics)
-        log(f"[eval] val loss={r['loss']:.4f}  PA={r['pa']:.2f}  AHP={r['ahp']:.2f}  n={r['n']}")
-        json.dump({**r, "per_sample": metrics.per_sample()},
-                  open(os.path.join(args.out, "logs", "eval_vp.json"), "w"))
+    if args.text_baseline or args.eval_only:
+        if args.text_baseline:
+            res = eval_all(lambda vc, vl, vm: evaluate_text(model.base, vl, vc, vm))
+        else:
+            res = eval_all(lambda vc, vl, vm: evaluate(model, vl, vm))
+        log(f"[{'text baseline' if args.text_baseline else 'eval'}] mean loss={res['loss']:.4f}  {fmt(res)}")
+        dump("eval_text" if args.text_baseline else "eval_vp")
         return
 
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
@@ -310,7 +330,11 @@ def main():
     for _ in range((start_epoch - 1) * steps_per_epoch):
         sched.step()
 
-    history = []
+    hist_path = os.path.join(args.out, "history.json")
+    history = [h for h in json.load(open(hist_path)) if h["epoch"] < start_epoch] \
+        if args.resume and os.path.exists(hist_path) else []
+    if args.resume and "opt_state" in ck:
+        opt.load_state_dict(ck["opt_state"])
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         t0, run, n = time.time(), 0.0, 0
@@ -328,15 +352,15 @@ def main():
             n += len(img)
             if step % 100 == 0:
                 print(f"  [train] {step}/{steps_per_epoch}  loss={run / n:.4f}  {time.time() - t0:.0f}s", flush=True)
-        r = evaluate(model, va_loader, metrics)
+        r = eval_all(lambda vc, vl, vm: evaluate(model, vl, vm))
         gates = {k: round(m.gate.tanh().item(), 3) for k, m in model.vp_gca.items()} \
             if isinstance(model.vp_gca, torch.nn.ModuleDict) else {}
-        log(f"[{epoch:3d}/{args.epochs}] train={run / n:.4f}  val={r['loss']:.4f}  PA={r['pa']:.2f}  "
-            f"AHP={r['ahp']:.2f}  lr={sched.get_last_lr()[0]:.2e}  {time.time() - t0:.0f}s  gates={gates}")
+        log(f"[{epoch:3d}/{args.epochs}] train={run / n:.4f}  val={r['loss']:.4f}  {fmt(r)}  "
+            f"lr={sched.get_last_lr()[0]:.2e}  {time.time() - t0:.0f}s  gates={gates}")
         history.append({"epoch": epoch, "train_loss": run / n, **r})
-        json.dump(history, open(os.path.join(args.out, "history.json"), "w"), indent=2)
+        json.dump(history, open(hist_path, "w"), indent=2)
         ck = {"vp_state": model.trainable_state_dict(), "args": vars(args), "epoch": epoch,
-              "val": r, "best_val": min(best, r["loss"])}
+              "val": r, "best_val": min(best, r["loss"]), "opt_state": opt.state_dict()}
         torch.save(ck, os.path.join(args.out, "last.pth"))
         if r["loss"] < best:
             best = r["loss"]

@@ -101,6 +101,8 @@ def main():
         r = np.load(os.path.join(d, "refs.npz"))
         t = np.load(os.path.join(d, "targets.npz"))
         img_path = {int(i): q for i, q in zip(t["image_id"], json.load(open(os.path.join(d, "target_paths.json"))))}
+        if os.path.exists(os.path.join(d, "ref_paths.json")):
+            img_path.update({int(k): v for k, v in json.load(open(os.path.join(d, "ref_paths.json"))).items()})
         R = len(r["ann_id"])
         sub, box_name, fn = ("crops_sq", "crop_box_sq.npy", _work_square) if args.square else \
             ("crops", "crop_box.npy", _work)

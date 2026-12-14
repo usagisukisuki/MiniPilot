@@ -391,6 +391,58 @@ With the caches, the SteerViT checkpoint is used only for the val loss (computed
 
 ---
 
+## Visual prompt (`tools/train_vp.py`)
+
+`VisualPromptPilot` (in `model.py`) prompts MiniPilot with **a bbox in another image** instead of text: given a reference image with a box around an object, it outputs a heatmap over the target image for every object of the same category. MiniPilot stays frozen. A separate set of GCA layers (`vp_gca`, blocks 6–11) and a seg head are trained on top of it, about 5.6M parameters. The reference goes through the same frozen DINOv3, and the patch tokens inside the box become the GCA keys and values (`--encoder region`). With `--ref-mode crop`, the reference is the box cut out of the original image (+10% context on each side) at 112px, so small objects keep their detail.
+
+- **Teacher**: mask coverage (14×14) of all instances of that category in the target, normalized to a distribution (soft CE).
+- **Reference**: in training, a random box of the same category from a different image, redrawn every epoch. In val, one fixed box per target (seed 0).
+- **Metrics**: PA (the peak patch falls inside a GT box of the category) and AHP (heatmap mass on patches that overlap those boxes).
+
+### Data (`tools/precompute_vp.py --source`)
+
+| Source | Categories | Train targets | Val targets | Teacher | Notes |
+|---|---|---|---|---|---|
+| `coco` (COCO 2017) | 80 | 273,077 | 12,478 | polygon / RLE masks | train excludes the RefCOCO / + / g val and test images |
+| `lvis` (LVIS v1) | 1,203 | 230,426 | 11,214 | polygon masks | val uses only val2017 images; not-exhaustive categories are never targets |
+| `mapillary` (Vistas v2.0, thing classes) | 70 | 71,325 | 7,868 | filled bboxes (no masks on disk) | size threshold applied after scaling the long side to 640px |
+
+A target is an (image, category) pair with at least one non-crowd instance of ≥32² px whose category also has a reference in another image.
+
+```bash
+# 1. Reference / target index and teacher coverage (CPU), then the reference crops
+python tools/precompute_vp.py --source coco      --out /data2/kato/dataset/vp_cache_coco
+python tools/precompute_vp.py --source lvis      --out /data2/kato/dataset/vp_cache_lvis
+python tools/precompute_vp.py --source mapillary --out /data2/kato/dataset/vp_cache_mapillary
+python tools/build_vp_crops.py --vp-cache /data2/kato/dataset/vp_cache_coco   # likewise for lvis / mapillary
+# 2. Add the target images that are not in the image cache yet (the Mapillary images)
+python tools/build_img_cache.py --out /data2/kato/dataset/img_cache_224 \
+    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary
+# 3. Train on all three (10 epochs, ~50 min per epoch on one GPU once the crops are in the page cache)
+python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
+    --base-ckpt ./result/ckpts_minipilot_steervit_distill_gcafix_deep6_h8_mlp_mask/best_model.pth \
+    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary \
+    --img-cache /data2/kato/dataset/img_cache_224 \
+    --out ./result/ckpts_vp_mix_crop112 --epochs 10 --batch-size 256 --lr 3e-4
+# Evaluate only: add --eval-only --resume <ckpt>. Resume a stopped run: add --resume <out>/last.pth
+```
+
+With several caches, `--vp-cache` takes a comma-separated list. Their train sets are concatenated, each val set is evaluated separately, and `best_model.pth` is chosen by the mean of the val losses. On `--resume`, `history.json` keeps the earlier epochs and the optimizer state is restored, if the checkpoint has one.
+
+### Results (val, PA / AHP %)
+
+| Model | Train data | COCO val2017 | LVIS val | Mapillary val |
+|---|---|---|---|---|
+| MiniPilot, text prompt (category name) | — | 85.7 / 77.4 | — | — |
+| region, full 224px reference | COCO, 20 ep | 82.4 / 79.9 | — | — |
+| region, 112px crop | COCO, 20 ep (best: ep 16) | **84.1 / 81.5** | — | — |
+| region, 112px square crop (`crop_sq`) | COCO, 20 ep | 83.8 / 81.5 | — | — |
+| region, 112px crop | COCO + LVIS + Mapillary, 10 ep | 83.2 / 79.7 | 75.1 / 71.8 | 67.0 / 68.3 |
+
+The mixed model covers 1,203 + 70 more categories but ends 0.9 PA / 1.8 AHP below the COCO-only model on COCO val2017. Both runs take a similar number of steps. In the mixed run, PA stays flat after epoch 7 and only AHP keeps rising. `tools/vis_vp.py` draws sample heatmaps (see `analysis/vp_crop112/`).
+
+---
+
 ## Attention Distillation (`--attn-distil`)
 
 With `--teacher steervit` or `--teacher both`, in addition to the output heatmap, the **Self-Attention (SA)** and **Cross-Attention (CA)** distributions of each Transformer block can also be distilled from the teacher.
@@ -698,6 +750,10 @@ MiniPilot/
     build_img_cache.py    # resized image cache (--img-cache)
     precompute_teacher.py # SteerViT teacher cache (--teacher-cache)
     precompute_mask.py    # object-mask coverage cache (--mask-cache)
+    precompute_vp.py      # visual-prompt reference / target caches (COCO / LVIS / Mapillary)
+    build_vp_crops.py     # visual-prompt reference crops (--ref-mode crop / crop_sq)
+    train_vp.py           # visual-prompt MiniPilot training / evaluation
+    vis_vp.py             # visual-prompt sample heatmaps
     eval_by_type.py       # PA / AHP by expression type (spatial, color, short, long, …) vs SteerViT
     plot_model_size.py    # assets/model_size_comparison.png (size / FLOPs / mean PA vs SteerViT)
   docs/

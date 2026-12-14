@@ -66,6 +66,8 @@ def main():
     p.add_argument("--size", type=int, default=224)
     p.add_argument("--out", required=True)
     p.add_argument("--workers", type=int, default=24)
+    p.add_argument("--vp-cache", default=None,
+                   help="カンマ区切りの VP キャッシュ: その train/val の target 画像を追加する (--dataset は無視)")
     args = p.parse_args()
 
     names = D.DATASET_PRESETS.get(args.dataset) or args.dataset.split(",")
@@ -75,7 +77,11 @@ def main():
         with open(meta_path) as f:
             assert json.load(f)["size"] == args.size, "既存キャッシュとサイズが異なる"
 
-    paths = _collect_paths(names)
+    if args.vp_cache:
+        paths = sorted({os.path.abspath(q) for r in args.vp_cache.split(",") for sp in ("train", "val")
+                        for q in json.load(open(os.path.join(r, sp, "target_paths.json")))})
+    else:
+        paths = _collect_paths(names)
     print(f"画像 {len(paths):,} 枚 → {args.out} ({args.size}x{args.size})", flush=True)
 
     index_path = os.path.join(args.out, "index.json")
