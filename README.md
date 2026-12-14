@@ -4,7 +4,8 @@
 
 ---
 <p align="center">
-  <img src="assets/model_size_comparison.png" alt="Model size comparison" width="800">
+  <img src="assets/model_size_comparison.png" alt="Model size comparison" width="51.4%">
+  <img src="assets/heatmap_examples.png" alt="Heatmaps for a text, visual and audio prompt" width="46.6%">
 </p>
 
 
@@ -73,55 +74,33 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 | SteerViT (original) | 26.0 | 28.7 | 29.2 | 28.1 | 28.8 | 30.5 | 32.6 | 23.5 | 18.2 |
 | **MiniPilot** | 21.1 | 24.2 | 23.4 | 24.4 | 25.0 | 24.8 | 30.7 | 23.4 | 17.8 |
 
-- Compared with SteerViT, **MiniPilot** is higher in PA on RefCOCO val / testA / testB (+2.6 / +2.5 / +3.7pt), RefCOCOg (+1.0pt), VG (+1.8pt) and GQA (+5.7pt), on par on RefCOCO+ (−0.1 / −0.2 / −0.1pt), and higher in the mean over the 9 sets (PA 81.0 vs 79.1, AHP 73.4 vs 72.3). AHP is higher on RefCOCO (+2.6–5.5pt) and GQA (+3.3pt), equal on RefCOCO+ testB and 1.2–2.2pt lower on RefCOCO+ val / testA and RefCOCOg. The remaining gap is in long RefCOCO+ expressions (PA −1.7pt, AHP −2.7pt by expression type), which describe the object by appearance only. PA_wrong is lower than SteerViT's on every set, i.e. MiniPilot relies more on the text.
-- GQA is in neither SteerViT's nor MiniPilot's training data. Its texts are only "attribute name", often shared by several objects in the image, and half of the objects are small ([`analysis/gqa`](analysis/gqa/README.md)).
-- What each part of the recipe contributes (GCA placement, 8 heads, MLP connector, mask-sharpened teacher) is in [docs/ablation.md](docs/ablation.md).
 
 ### Model size and compute (vs. SteerViT)
 
-| Model | Vision / Text | Total params | Trainable | FLOPs (B=1) | RefCOCO val PA |
+| Model | Vision / Prompt encoder | Total params | Trainable | FLOPs (B=1) | RefCOCO val PA |
 |---|---|---:|---:|---:|---:|
 | SteerViT (original) | DINOv2 ViT-B/14 / RoBERTa-large | 464.4M | 23.1M | 135.76G (336px) | 87.9 |
 | **MiniPilot** | DINOv3 ViT-S/16 / MiniLM-L6 | 49.9M (10.7%) | 5.62M | 10.74G (7.9%) | 90.5 |
+| **MiniPilot + visual prompt** | DINOv3 ViT-S/16 / the same DINOv3 (112px crop) | 27.2M (5.9%) | 5.63M | 12.99G (9.6%) | — |
+| **MiniPilot + audio prompt** | DINOv3 ViT-S/16 / EfficientAT mn10_as (10 s clip) | 31.1M (6.7%) | 6.51M | 11.59G (8.5%) | — |
 
-- (%) is relative to SteerViT. Trainable = connector + GatedCrossAttn + lin_seg_head.
-- Values are taken from the parameter / FLOPs tables printed by `test.py`.
-- 76% of SteerViT's parameters are in the text encoder (RoBERTa-large, 355M). For MiniPilot the text side (MiniLM-L6, 22.7M) still accounts for 45% of the total.
-- SteerViT was evaluated with `test.py` (without `--no-steervit`); logs are in `result/steervit_original/logs/test_output_steervit_*.txt`.
-- **MiniPilot** reaches a higher mean PA (81.0 vs 79.1) and AHP (73.4 vs 72.3) than SteerViT with 10.7% of the parameters and 7.9% of the FLOPs.
 
-### Visual prompt (bbox in another image)
-
-Instead of text, the prompt is a box around an object in another image, and the target is every object of that category (`tools/train_vp.py --eval-only`, best-val-loss checkpoint). MiniPilot stays frozen; only the visual-prompt GCA set and seg head are trained (5.6M parameters). Setup and commands are in [Visual prompt](#visual-prompt-toolstrain_vppy).
+### Visual prompt
 
 | Model | Train data | COCO PA | COCO AHP | LVIS PA | LVIS AHP | Mapillary PA | Mapillary AHP |
 |---|---|---:|---:|---:|---:|---:|---:|
 | MiniPilot, text prompt (category name) | — | **85.7** | 77.4 | — | — | — | — |
-| region, full 224px reference | COCO, 20 ep | 82.4 | 79.9 | — | — | — | — |
-| region, 112px crop | COCO, 20 ep | 84.1 | 81.5 | — | — | — | — |
-| region, 112px square crop | COCO, 20 ep | 83.8 | **81.5** | — | — | — | — |
 | **region, 112px crop** | COCO + LVIS + Mapillary, 10 ep | 83.2 | 79.7 | **75.1** | **71.8** | **67.0** | **68.3** |
 
-- Val sets: COCO val2017 (80 categories, 12,478 targets), LVIS v1 val on val2017 images (1,203 categories, 11,214), Mapillary Vistas v2.0 validation thing classes (70 categories, 7,868). Each target has one fixed reference box from a different image.
-- AHP is the heatmap mass on patches that overlap any GT box of the category. The 112px crop and the square crop tie at 81.5 (81.45 vs 81.54).
-- On COCO, the text prompt gives the highest PA, but every visual-prompt model has a higher AHP (+2.3–4.1pt). The likely reason is that the visual-prompt models are trained to cover every instance of the category, while MiniPilot was trained to point at one referred object.
-- Cutting the reference box out at 112px instead of using the whole 224px image raises COCO PA / AHP by +1.7 / +1.6pt.
-- Training on COCO + LVIS + Mapillary adds 1,203 + 70 categories but costs 0.9 PA / 1.8 AHP on COCO compared with COCO-only training, for a similar number of steps. In the mixed run, PA stays flat after epoch 7 and only AHP keeps rising.
+
 
 ### Audio prompt (FSD50K clip)
-
-Here the prompt is a sound clip, and the target is every object of the clip's category in an image (`tools/train_ap.py --eval-only`, best-val-loss checkpoint). Sound and image are joined only by category; they are not recorded together. MiniPilot and the audio encoder (EfficientAT mn10_as) stay frozen; only the audio-prompt GCA set, connector and seg head are trained (6.5M parameters). Setup and commands are in [Audio prompt](#audio-prompt-toolstrain_appy).
 
 | Prompt | PA | AHP | PA (category mean) | AHP (category mean) |
 |---|---:|---:|---:|---:|
 | MiniPilot, text prompt (category name) | **90.4** | **84.4** | **80.2** | 70.2 |
-| audio, mn10 tokens | 82.6 | 81.5 | 72.9 | 71.9 |
 | **audio, mn10 tokens + random token spans** (`--crop-min 0.3`) | 84.1 | 83.5 | 73.5 | **73.1** |
 
-- Val set: 5,409 targets of 28 categories (19 COCO, 9 LVIS) on val2017 images. Each target is paired with one fixed FSD50K eval clip of its category. person makes up 46% of the targets, so the category mean is reported as well.
-- The audio prompt is 6.3 PA below the text prompt but only 0.9 AHP below it, and 2.9 AHP above it in the category mean. Training on random token spans (30–100% of the clip) adds +1.5 PA / +2.0 AHP. With dev-val clips instead of eval clips, the same checkpoint scores 84.9 / 83.9.
-- Per category, animal calls and engines are on par with text (PA: cat 96.2 vs 97.8, dog 88.8 vs 91.1, airplane 93.5 vs 98.9). Sounds that are hard to tell apart are the weak spot: cabinet 29.0 vs 93.5 (cupboard and drawer sounds), bus 60.6 vs 91.1, truck 64.3 vs 79.0, sink 53.9 vs 76.0. Audio beats text where the category name is ambiguous or the text model misses instances: fan PA 50.0 vs 10.0, clock AHP 89.0 vs 58.9.
-- Val loss is lowest at epoch 2 and rises afterwards, while PA / AHP stay flat. The 13,615 training clips are seen many times with frozen tokens; random token spans slow this down but do not stop it.
 
 ---
 
@@ -458,7 +437,7 @@ python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
 
 With several caches, `--vp-cache` takes a comma-separated list. Their train sets are concatenated, each val set is evaluated separately, and `best_model.pth` is chosen by the mean of the val losses. On `--resume`, `history.json` keeps the earlier epochs and the optimizer state is restored, if the checkpoint has one.
 
-The results are in [Result → Visual prompt](#visual-prompt-bbox-in-another-image). `tools/vis_vp.py` draws sample heatmaps (see `analysis/vp_crop112/`).
+The results are in [Result → Visual prompt](#visual-prompt). `tools/vis_vp.py` draws sample heatmaps (see `analysis/vp_crop112/`).
 
 ---
 
