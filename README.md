@@ -112,6 +112,21 @@ Instead of text, the prompt is a box around an object in another image, and the 
 - Cutting the reference box out at 112px instead of using the whole 224px image raises COCO PA / AHP by +1.7 / +1.6pt.
 - Training on COCO + LVIS + Mapillary adds 1,203 + 70 categories but costs 0.9 PA / 1.8 AHP on COCO compared with COCO-only training, for a similar number of steps. In the mixed run, PA stays flat after epoch 7 and only AHP keeps rising.
 
+### Audio prompt (FSD50K clip)
+
+Here the prompt is a sound clip, and the target is every object of the clip's category in an image (`tools/train_ap.py --eval-only`, best-val-loss checkpoint). Sound and image are joined only by category; they are not recorded together. MiniPilot and the audio encoder (EfficientAT mn10_as) stay frozen; only the audio-prompt GCA set, connector and seg head are trained (6.5M parameters). Setup and commands are in [Audio prompt](#audio-prompt-toolstrain_appy).
+
+| Prompt | PA | AHP | PA (category mean) | AHP (category mean) |
+|---|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | **90.4** | **84.4** | **80.2** | 70.2 |
+| audio, mn10 tokens | 82.6 | 81.5 | 72.9 | 71.9 |
+| **audio, mn10 tokens + random token spans** (`--crop-min 0.3`) | 84.1 | 83.5 | 73.5 | **73.1** |
+
+- Val set: 5,409 targets of 28 categories (19 COCO, 9 LVIS) on val2017 images. Each target is paired with one fixed FSD50K eval clip of its category. person makes up 46% of the targets, so the category mean is reported as well.
+- The audio prompt is 6.3 PA below the text prompt but only 0.9 AHP below it, and 2.9 AHP above it in the category mean. Training on random token spans (30–100% of the clip) adds +1.5 PA / +2.0 AHP. With dev-val clips instead of eval clips, the same checkpoint scores 84.9 / 83.9.
+- Per category, animal calls and engines are on par with text (PA: cat 96.2 vs 97.8, dog 88.8 vs 91.1, airplane 93.5 vs 98.9). Sounds that are hard to tell apart are the weak spot: cabinet 29.0 vs 93.5 (cupboard and drawer sounds), bus 60.6 vs 91.1, truck 64.3 vs 79.0, sink 53.9 vs 76.0. Audio beats text where the category name is ambiguous or the text model misses instances: fan PA 50.0 vs 10.0, clock AHP 89.0 vs 58.9.
+- Val loss is lowest at epoch 2 and rises afterwards, while PA / AHP stay flat. The 13,615 training clips are seen many times with frozen tokens; random token spans slow this down but do not stop it.
+
 ---
 
 ## Architecture
@@ -451,6 +466,45 @@ The results are in [Result → Visual prompt](#visual-prompt-bbox-in-another-ima
 
 ---
 
+## Audio prompt (`tools/train_ap.py`)
+
+`AudioPromptPilot` (in `model.py`) prompts MiniPilot with **a sound clip**: given a clip from FSD50K (a dog barking, a toilet flushing, …), it outputs a heatmap over an image for every object of that category. The pairs are formed by category only, so the task is to recognize what makes the sound and point at it. It has the same shape as the visual-prompt region encoder. Each clip goes through the frozen EfficientAT mn10_as (AudioSet-trained). Its last feature map, averaged over frequency, gives a token sequence of about 3 tokens per second (960-d, first 10 s, at most 32 tokens). A LayerNorm + 2-layer MLP connector turns these into the keys and values of a separate GCA set (blocks 6–11), initialized from the text GCA. MiniPilot stays frozen.
+
+- **Clips** (`tools/audio_class_map.json`): FSD50K labels map to COCO / LVIS categories, for example Bark → dog, Speech → person, Toilet_flush → toilet, Strum → guitar. COCO is used when it has the category, because LVIS annotates the same train2017 / val2017 images. A clip is used when its leaf labels all map to the same category. Leaf labels are those that are not an ancestor of another label of the clip in the AudioSet ontology. Generic labels such as Music, Engine and Vehicle are ignored. Clips with any other sound are dropped.
+- **Targets and teacher**: the targets of that category in the existing VP caches (`vp_cache_coco`, `vp_cache_lvis`). The teacher is the same mask-coverage distribution as in the visual prompt.
+- **Categories**: a category is kept when it has at least 20 / 3 / 5 clips in train / val / eval and at least 50 / 5 train / val targets. This leaves 28 categories (19 COCO, 9 LVIS). Most instruments and tools drop out because LVIS has almost no images of them (drum 24, cymbal 7, violin 6 train targets).
+
+| Split | Clips | Targets | Use |
+|---|---:|---:|---|
+| train | 13,615 (dev, train) | 120,748 (train2017) | training |
+| val | 1,559 (dev, val) | 5,409 (val2017) | `best_model.pth` selection |
+| eval | 3,576 (FSD50K eval) | the same 5,409 | final numbers (`--eval-only`) |
+
+- **Sampling**: person has 46% of the targets and 44% of the clips. Each training sample therefore draws a category with probability ∝ √(target count), then a target and a training clip of that category. One epoch is 120,000 samples. Val and eval pair each target with one fixed clip (seed 0).
+- **Metrics**: PA / AHP as in the visual prompt, averaged over targets and over categories.
+
+```bash
+# 0. FSD50K (dev / eval audio, ground truth, metadata) in /data2/kato/dataset/fsd50k, the AudioSet ontology in
+#    /data2/kato/dataset/audioset_ontology/ontology.json, EfficientAT cloned to /data2/kato/EfficientAT and
+#    pretrained_weights/mn10_as_mAP_471.pt from its v0.0.1 release
+# 1. Clip / target index (CPU, a few seconds), then the mn10 tokens (~5 min on one GPU, 1.2GB)
+python tools/precompute_audio.py --stage index --out /data2/kato/dataset/ap_cache_fsd50k
+python tools/precompute_audio.py --stage tok   --out /data2/kato/dataset/ap_cache_fsd50k
+# 2. Train (10 epochs, ~3 min per epoch on one GPU), then evaluate the best checkpoint on the eval clips
+python tools/train_ap.py --out ./result/ckpts_ap_mn10_crop --crop-min 0.3
+python tools/train_ap.py --out ./result/ckpts_ap_mn10_crop --eval-only --resume ./result/ckpts_ap_mn10_crop/best_model.pth
+# Text-prompt baseline on the same targets (prompt = category name)
+python tools/train_ap.py --out ./result/ckpts_ap_mn10_crop --text-baseline
+# Sample heatmaps (one target per category)
+python tools/vis_ap.py --ckpt ./result/ckpts_ap_mn10_crop/best_model.pth --out ./analysis/ap
+```
+
+The mel front end in `precompute_audio.py` reproduces EfficientAT's `AugmentMelSTFT` in eval mode without torchaudio, because the installed torchaudio does not load against torch 2.10. It is computed in fp32: in fp16 the power spectrum of loud clips overflows. On 500 FSD50K eval clips, mn10's top-1 / top-5 over the 200 FSD50K classes is 43.8 / 61.4% with this front end. Variants without pre-emphasis or normalization score lower.
+
+The results are in [Result → Audio prompt](#audio-prompt-fsd50k-clip). `analysis/ap/` shows a spectrogram, the audio-prompt heatmap and the text-prompt heatmap for one target per category.
+
+---
+
 ## Attention Distillation (`--attn-distil`)
 
 With `--teacher steervit` or `--teacher both`, in addition to the output heatmap, the **Self-Attention (SA)** and **Cross-Attention (CA)** distributions of each Transformer block can also be distilled from the teacher.
@@ -762,6 +816,10 @@ MiniPilot/
     build_vp_crops.py     # visual-prompt reference crops (--ref-mode crop / crop_sq)
     train_vp.py           # visual-prompt MiniPilot training / evaluation
     vis_vp.py             # visual-prompt sample heatmaps
+    audio_class_map.json  # FSD50K label → COCO / LVIS category for the audio prompt
+    precompute_audio.py   # audio-prompt clip / target index and mn10 token cache (FSD50K)
+    train_ap.py           # audio-prompt MiniPilot training / evaluation
+    vis_ap.py             # audio-prompt sample heatmaps (spectrogram / audio / text)
     eval_by_type.py       # PA / AHP by expression type (spatial, color, short, long, …) vs SteerViT
     plot_model_size.py    # assets/model_size_comparison.png (size / FLOPs / mean PA vs SteerViT)
   docs/
