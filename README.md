@@ -10,12 +10,13 @@
 
 ## Model
 
-| Name | Vision Encoder | Text Encoder | Grid | `d_vis` | Params (trainable) |
-|------|---------------|-------------|---------|---------|----------------------|
-| **MiniPilot** | DINOv3 ViT-S/16 (`dinov3_vits`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 384 | ~5.6M |
-| **NanoPilot** | ViT-Tiny/16 (`vit_tiny`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 192 | ~2M |
-| **PicoPilot** | EfficientFormerV2-S0 (`efficientformerv2_s0`) | MiniLM-L6 (`minilm-l6`) | 7×7 (49) | 176 | ~1.1M |
-| **FemtoPilot** | MobileViT-XXS (`mobilevit_xxs`) | MiniLM-L6 (`minilm-l6`) | 8×8 (64) | 320 | ~2M |
+| Name | Prompt | Vision Encoder | Prompt Encoder | Grid | `d_vis` | Params (trainable) |
+|------|--------|---------------|----------------|------|---------|--------------------|
+| **MiniPilot** | text | DINOv3 ViT-S/16 (`dinov3_vits`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 384 | ~5.6M |
+| **MiniPilot + visual prompt** | bbox in another image (112px crop) | DINOv3 ViT-S/16, frozen MiniPilot | the same frozen DINOv3 (patch tokens inside the bbox) | 14×14 (196) | 384 | ~5.6M |
+| **MiniPilot + audio prompt** | sound clip | DINOv3 ViT-S/16, frozen MiniPilot | EfficientAT mn10_as, frozen (time tokens) | 14×14 (196) | 384 | ~6.5M |
+
+The visual / audio prompt models keep all of MiniPilot frozen. Their trainable parameters are a separate GCA set (blocks 6–11), a connector, null tokens and a seg head, initialized from MiniPilot's. Details are in [Visual prompt](#visual-prompt-toolstrain_vppy) and [Audio prompt](#audio-prompt-toolstrain_appy).
 
 ```bash
 # MiniPilot (GCA in blocks 6–11 with 8 heads, MLP connector, SteerViT teacher sharpened by the object mask;
@@ -29,14 +30,15 @@ python train.py --config configs/config.yaml --vision-encoder dinov3_vits --text
     --gca-mask --gca-pos pre --gca-blocks 6-11 --gca-heads 8 --connector mlp \
     --out ./result/ckpts_minipilot
 
-# NanoPilot
-python train.py --config configs/config.yaml --vision-encoder vit_tiny --text-encoder minilm-l6 --out ./result/ckpts_nanopilot
+# MiniPilot + visual prompt (on top of the MiniPilot checkpoint; needs the VP caches, see "Visual prompt" below)
+python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth \
+    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary \
+    --out ./result/ckpts_vp_mix_crop112 --epochs 10
 
-# PicoPilot
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --text-encoder minilm-l6 --out ./result/ckpts_picopilot
-
-# FemtoPilot
-python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --text-encoder minilm-l6 --out ./result/ckpts_femtopilot
+# MiniPilot + audio prompt (on top of the MiniPilot checkpoint; needs the audio cache, see "Audio prompt" below)
+python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth \
+    --out ./result/ckpts_ap_mn10_crop --crop-min 0.3
 ```
 
 ## Result
