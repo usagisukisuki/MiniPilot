@@ -46,7 +46,6 @@ python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth \
 Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpoint). Values are in %; bold marks the best value in each column. The intermediate models, pilots and analyses behind MiniPilot are in [docs/ablation.md](docs/ablation.md).
 
 - **MiniPilot**: DINOv3 ViT-S/16 + MiniLM-L6 (both frozen), GCA in blocks 6–11 with 8 heads, MLP connector, distilled from the SteerViT heatmap sharpened by the object mask (see [Training MiniPilot](#training-minipilot)). Trained on `--dataset steervit` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) for 15 epochs, best val loss at epoch 11.
-- **NanoPilot**: ViT-Tiny/16 + MiniLM-L6, trained with the bbox teacher on `--dataset all` (RefCOCO/+/g, VG, GQA) for 30 epochs.
 - **SteerViT**: the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid), evaluated with the same script.
 
 - **PA** (Pointing Accuracy): fraction of samples where the center of the heatmap's argmax patch falls inside the GT bbox (↑)
@@ -59,7 +58,6 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 87.9 | 89.6 | 85.3 | **80.4** | **86.3** | **74.3** | 84.2 | 71.1 | 53.0 | 79.1 |
 | **MiniPilot** | **90.5** | **92.1** | **89.0** | 80.3 | 86.1 | 74.2 | **85.2** | **72.9** | **58.7** | **81.0** |
-| NanoPilot | 79.0 | 79.4 | 77.6 | 64.5 | 69.4 | 58.5 | 71.4 | 64.9 | 51.7 | 68.5 |
 
 ### AHP (%)
 
@@ -67,7 +65,6 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 80.1 | 84.2 | 75.4 | **74.9** | **82.2** | **66.5** | **78.0** | **61.6** | 47.9 | 72.3 |
 | **MiniPilot** | **83.9** | **86.8** | **80.9** | 73.7 | 80.0 | **66.5** | 76.7 | 61.3 | **51.2** | **73.4** |
-| NanoPilot | 67.3 | 68.2 | 66.4 | 54.3 | 57.6 | 50.0 | 59.5 | 53.6 | 44.8 | 58.0 |
 
 ### PA_wrong (%)
 
@@ -75,12 +72,10 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 26.0 | 28.7 | 29.2 | 28.1 | 28.8 | 30.5 | 32.6 | 23.5 | 18.2 |
 | **MiniPilot** | 21.1 | 24.2 | 23.4 | 24.4 | 25.0 | 24.8 | 30.7 | 23.4 | 17.8 |
-| NanoPilot | 22.5 | 24.9 | 22.8 | 24.6 | 27.4 | 26.1 | 30.3 | 23.3 | 17.3 |
 
 - Compared with SteerViT, **MiniPilot** is higher in PA on RefCOCO val / testA / testB (+2.6 / +2.5 / +3.7pt), RefCOCOg (+1.0pt), VG (+1.8pt) and GQA (+5.7pt), on par on RefCOCO+ (−0.1 / −0.2 / −0.1pt), and higher in the mean over the 9 sets (PA 81.0 vs 79.1, AHP 73.4 vs 72.3). AHP is higher on RefCOCO (+2.6–5.5pt) and GQA (+3.3pt), equal on RefCOCO+ testB and 1.2–2.2pt lower on RefCOCO+ val / testA and RefCOCOg. The remaining gap is in long RefCOCO+ expressions (PA −1.7pt, AHP −2.7pt by expression type), which describe the object by appearance only. PA_wrong is lower than SteerViT's on every set, i.e. MiniPilot relies more on the text.
 - GQA is in neither SteerViT's nor MiniPilot's training data. Its texts are only "attribute name", often shared by several objects in the image, and half of the objects are small ([`analysis/gqa`](analysis/gqa/README.md)).
 - What each part of the recipe contributes (GCA placement, 8 heads, MLP connector, mask-sharpened teacher) is in [docs/ablation.md](docs/ablation.md).
-- NanoPilot's RefCOCO+ / RefCOCOg / GQA numbers are taken from the text logs (`result/ckpts_minilm_l6/logs/test_output_minilm_l6_*.txt`).
 
 ### Model size and compute (vs. SteerViT)
 
@@ -88,11 +83,10 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 |---|---|---:|---:|---:|---:|
 | SteerViT (original) | DINOv2 ViT-B/14 / RoBERTa-large | 464.4M | 23.1M | 135.76G (336px) | 87.9 |
 | **MiniPilot** | DINOv3 ViT-S/16 / MiniLM-L6 | 49.9M (10.7%) | 5.62M | 10.74G (7.9%) | 90.5 |
-| NanoPilot | ViT-Tiny/16 / MiniLM-L6 | 30.5M (6.6%) | 2.30M | 3.38G (2.5%) | 79.0 |
 
 - (%) is relative to SteerViT. Trainable = connector + GatedCrossAttn + lin_seg_head.
 - Values are taken from the parameter / FLOPs tables printed by `test.py`.
-- 76% of SteerViT's parameters are in the text encoder (RoBERTa-large, 355M). For MiniPilot / NanoPilot the text side (MiniLM-L6, 22.7M) still accounts for 40–70% of the total.
+- 76% of SteerViT's parameters are in the text encoder (RoBERTa-large, 355M). For MiniPilot the text side (MiniLM-L6, 22.7M) still accounts for 45% of the total.
 - SteerViT was evaluated with `test.py` (without `--no-steervit`); logs are in `result/steervit_original/logs/test_output_steervit_*.txt`.
 - **MiniPilot** reaches a higher mean PA (81.0 vs 79.1) and AHP (73.4 vs 72.3) than SteerViT with 10.7% of the parameters and 7.9% of the FLOPs.
 
@@ -175,7 +169,7 @@ Changing the vision encoder automatically changes the `connector` size (`d_text 
 The setting is saved in the checkpoint and restored automatically when `test.py` loads it.
 
 ```bash
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./result/ckpts_picopilot
+python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./result/ckpts_efficientformer
 python train.py --config configs/config.yaml --vision-encoder fastvit_t8 --out ./result/ckpts_fastvit
 python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --out ./result/ckpts_mobilevit
 ```
@@ -203,7 +197,7 @@ The `--teacher` option selects the soft target the student is trained to match (
 | `--teacher` | Teacher distribution | Needs SteerViT | Used for |
 |---|---|---|---|
 | `steervit` (default) | SteerViT heatmap (optionally sharpened by the object mask, `--mask-cache`) | yes (or a teacher cache) | MiniPilot (with `--mask-cache`) |
-| `bbox` | patch-overlap area of the GT bbox | no | NanoPilot |
+| `bbox` | patch-overlap area of the GT bbox | no | `train.sh` baseline |
 | `both` | 0.5 × SteerViT + 0.5 × bbox | yes (or a teacher cache) | — |
 
 ### `steervit`
@@ -349,7 +343,7 @@ python train.py --config configs/config.yaml --epochs 30 --batch-size 128 --text
 ### `train.sh` (recommended)
 
 ```bash
-# bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset=all]
+# bash train.sh minipilot [dataset=all]
 CUDA_VISIBLE_DEVICES=0 IMG_CACHE=/data2/kato/dataset/img_cache_224 bash train.sh minipilot steervit
 ```
 
@@ -775,21 +769,21 @@ The text encoder is restored automatically from the checkpoint.
 bash test.sh ./result/ckpts_minipilot_steervit_distill/best_model.pth
 
 # Evaluate using the paths in config.yaml
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth
 
 # Specify a split
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --split val
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --split val
 
 # Switch datasets
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset refcoco+
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset vg
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset gqa
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --dataset refcoco+
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --dataset vg
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --dataset gqa
 
 # Limit the number of samples for a quick check
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --max-samples 500
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --max-samples 500
 
 # Skip the comparison with SteerViT (TinySteerViT only)
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --no-steervit
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --no-steervit
 ```
 
 ---
@@ -828,6 +822,6 @@ MiniPilot/
     ablation.md           # intermediate models, pilots, options that did not help, analysis index
   analysis/               # per-analysis results (GCA layers / heads, expression types, GQA, temperature)
   requirements.txt        # requirements
-  train.sh                # training (bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset])
+  train.sh                # training (bash train.sh minipilot [dataset])
   test.sh                 # evaluation on all datasets (bash test.sh <ckpt_path>)
 ```
