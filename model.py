@@ -824,6 +824,64 @@ class VisualPromptPilot(nn.Module):
         return {k: v for k, v in self.state_dict().items() if not k.startswith("base.")}
 
 
+class AudioPromptPilot(nn.Module):
+    """
+    audio prompt 版 MiniPilot: 音声クリップで示したカテゴリの物体を、画像のヒートマップで示す。
+
+    音声は凍結した音声エンコーダ (EfficientAT mn10_as) の最終層を周波数方向に平均したトークン列
+    (B, T, d_audio) として事前に計算しておく (tools/precompute_audio.py)。あとは VisualPromptPilot の
+    region encoder と同じ形: トークン列 → ap_connector (LayerNorm + 2 層 MLP) → 音声用の GCA。
+
+    学習するもの (base は全体を凍結):
+      ap_connector : d_audio → d のトークンごとの MLP
+      ap_null      : n_null 個の学習するトークン (プロンプトに似ていないパッチの行き先)
+      ap_gca       : テキスト用とは別の GCA (同じブロック・ヘッド数)。base の GCA の重みで初期化する
+      ap_seg_head  : base の lin_seg_head で初期化した別のヘッド
+    """
+
+    def __init__(self, base: "TinySteerViT", d_audio: int = 960, n_null: int = 4):
+        import copy
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        vm = base.vision_model
+        d = vm.trunk.embed_dim
+        self.d_vis, self.d_audio, self.n_null = d, d_audio, n_null
+        self.ap_connector = nn.Sequential(nn.LayerNorm(d_audio), nn.Linear(d_audio, 4 * d), nn.GELU(),
+                                          nn.Linear(4 * d, d))
+        self.ap_null = nn.Parameter(torch.randn(n_null, d) * 0.02)
+        self.ap_gca = copy.deepcopy(vm.gated_cross_attn)
+        self.ap_seg_head = copy.deepcopy(base.lin_seg_head)
+        for p in list(self.ap_gca.parameters()) + list(self.ap_seg_head.parameters()):
+            p.requires_grad_(True)
+
+    def encode_prompt(self, tok: torch.Tensor, tok_len: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """音声トークン (B, T, d_audio) + 長さ (B,) → GCA の (key/value (B, T + n_null, d), key_padding_mask)。
+        key_padding_mask は True = 使わない (長さより後ろのトークン)。null トークンは常に使う。"""
+        B, T = tok.shape[:2]
+        kv = self.ap_connector(tok.float())
+        pad = torch.arange(T, device=tok.device)[None, :] >= tok_len[:, None]
+        null = self.ap_null.unsqueeze(0).expand(B, -1, -1).to(kv.dtype)
+        pad_null = torch.zeros(B, self.n_null, dtype=torch.bool, device=tok.device)
+        return torch.cat([kv, null], dim=1), torch.cat([pad, pad_null], dim=1)
+
+    def forward(self, images: torch.Tensor, tok: torch.Tensor, tok_len: torch.Tensor) -> torch.Tensor:
+        """→ パッチの logits (B, grid*grid)。"""
+        kv, pad = self.encode_prompt(tok, tok_len)
+        vm = self.base.vision_model
+        feats = vm(images, kv, attn_mask=pad, gcas=self.ap_gca)
+        return self.ap_seg_head(feats[:, vm.trunk.num_prefix_tokens:, :]).squeeze(-1)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.base.eval()          # 凍結部分は常に eval
+        return self
+
+    def trainable_state_dict(self) -> dict:
+        return {k: v for k, v in self.state_dict().items() if not k.startswith("base.")}
+
+
 def bbox_to_patch_dist(
     bboxes:    torch.Tensor,   # (B, 4) [x1, y1, x2, y2] in [0, 1]
     grid_size: int,
