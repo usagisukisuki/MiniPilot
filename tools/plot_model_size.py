@@ -11,6 +11,7 @@ import os
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+plt.rcParams["font.family"] = "Noto Sans"  # README の図はすべて Noto Sans (等幅は Noto Sans Mono)
 from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
 
 # (SteerViT, MiniPilot)

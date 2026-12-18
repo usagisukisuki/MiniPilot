@@ -29,6 +29,7 @@ from types import SimpleNamespace
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+plt.rcParams["font.family"] = "Noto Sans"  # README の図はすべて Noto Sans (等幅は Noto Sans Mono)
 from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -185,7 +186,7 @@ def main():
                      color="0.45", style="italic")
         elif c == 1:
             top.text(0.5, PROMPT_H / 2, f'"{name}"', ha="center", va="center", fontsize=22,
-                     family="DejaVu Sans Mono")
+                     family="Noto Sans Mono")
         elif c == 2:
             rw, rh = ref_img.size
             h = PROMPT_H * 0.96
