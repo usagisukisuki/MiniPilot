@@ -60,12 +60,11 @@ def main():
     args = p.parse_args()
 
     pa = (sum(PA_STEERVIT) / len(PA_STEERVIT), sum(PA_MINIPILOT) / len(PA_MINIPILOT))
-    fig, axs = plt.subplots(1, 3, figsize=(20, 7.0), facecolor=BG)
+    fig, axs = plt.subplots(1, 3, figsize=(20, 6.0), facecolor=BG)
     panel(axs[0], "Parameters", PARAMS_M, lambda v: f"{v:.1f}M")
     panel(axs[1], "FLOPs / image", FLOPS_G, lambda v: f"{v:.1f}G")
     panel(axs[2], "Pointing accuracy (9-set mean)", pa, lambda v: f"{v:.1f}%")
-    fig.suptitle("MiniPilot vs. SteerViT", x=0.5, y=0.975, ha="center", fontsize=34, fontweight="bold", color=INK)
-    fig.subplots_adjust(left=0.035, right=0.985, top=0.80, bottom=0.11, wspace=0.10)
+    fig.subplots_adjust(left=0.035, right=0.985, top=0.88, bottom=0.13, wspace=0.10)
     fig.savefig(args.out, dpi=100, facecolor=BG)
     print(f"saved: {args.out}")
 
