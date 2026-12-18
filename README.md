@@ -2,7 +2,6 @@
   <img src="assets/minipilot_logo.svg" alt="MiniPilot logo" width="600">
 </p>
 
----
 
 ## Highlights
 
