@@ -7,7 +7,7 @@ vis_teaser.py - README 冒頭の図: 1 組のプロンプト (既定 airplane) �
 
 プロンプト: 参照と音声クリップは、そのカテゴリの val target のうち評価の固定の組で一番よく当たるもの
 (text / visual / audio の argmax がすべて GT bbox に入り、3 つの AHP の最小値が最大) に固定していた組。
-画像: --images (VP キャッシュ vp_cache_coco/val の target 番号)。既定は飛行機あり 2 枚 (地上 / 飛行中)、
+画像: --images (VP キャッシュ vp_cache_coco/val の target 番号)。既定は飛行機あり 2 枚 (飛行機だけ / 手前にジープとバイク、奥に飛行機)、
 飛行機なし 2 枚 (列車 / 猫)。
 色: DINOv3 は画像ごとに最大値で正規化。プロンプトの 3 列は全パネル共通のスケール (上限 = 3 列の全パネルの最大値)。
   --scale presence (既定): (z - 画像の中央値)+ × σ(s)。presence を学習した MiniPilot は写っている画像でロジット全体が
@@ -82,7 +82,7 @@ def main():
     p.add_argument("--ap-cache", default="/data2/kato/dataset/ap_cache_fsd50k")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
     p.add_argument("--category", default="airplane", help="プロンプトのカテゴリ (4 枚すべてに使う)")
-    p.add_argument("--images", default="2943,3046,9538,3484",
+    p.add_argument("--images", default="2943,2395,9538,3484",
                    help="2×2 に並べる画像 (vp_cache_coco/val の target 番号、カンマ区切り 4 つ)")
     p.add_argument("--scale", default="presence", choices=["logit", "presence"],
                    help="プロンプトの 3 列の色。logit = ロジットそのもの (0 以下は色なし)。presence = (z - 画像の中央値)+ "

@@ -3,10 +3,20 @@
 </p>
 
 ---
+
+## Highlights
+
 <p align="center">
-  <img src="assets/model_size_comparison.png" alt="Model size comparison" width="45.9%">
-  <img src="assets/heatmap_examples.png" alt="DINOv3 attention and heatmaps for a text, visual and audio prompt" width="52.1%">
+  <img src="assets/model_size_comparison.png" alt="Model size comparison" width="100%">
 </p>
+<p align="center">
+  <img src="assets/heatmap_examples.png" alt="DINOv3 attention and heatmaps for a text, visual and audio prompt" width="100%">
+</p>
+
+- **Smaller**: 10.7% of SteerViT's parameters and 7.9% of its FLOPs. Only 5.6M parameters are trained.
+- **More accurate**: MiniPilot reaches a higher mean PA and AHP distilled from SteerViT. 
+- **Multimodality**: the same frozen MiniPilot can be prompted with a text, a box in another image or a sound clip.
+- **Trains on one consumer GPU**: everything trains on a single RTX 4090 (24GB).
 
 
 ## Model
@@ -477,7 +487,7 @@ python tools/build_vp_neg.py --source coco --out /data2/kato/dataset/vp_cache_co
 # 2. Add the target images that are not in the image cache yet (the Mapillary images)
 python tools/build_img_cache.py --out /data2/kato/dataset/img_cache_224 \
     --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary
-# 3. Train on all three (10 epochs, ~50 min per epoch on one GPU once the crops are in the page cache)
+# 3. Train on all three (10 epochs, ~30–40 min per epoch on one RTX 4090 once the crops are in the page cache)
 python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
     --base-ckpt ./result/ckpts_minipilot/best_model.pth \
     --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary \
