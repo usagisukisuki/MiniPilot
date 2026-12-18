@@ -12,7 +12,7 @@ train_vp.py - visual prompt 版 MiniPilot (model.VisualPromptPilot) の学習と
 
 使い方:
   bash tools/run_gpu0.sh tools/train_vp.py \\
-      --base-ckpt ./result/ckpts_minipilot_steervit_distill_gcafix_deep6_h8_mlp_mask/best_model.pth \\
+      --base-ckpt ./result/ckpts_minipilot_presence/best_model.pth --presence-weight 0.5 \\
       --vp-cache /data2/kato/dataset/vp_cache_coco --img-cache /data2/kato/dataset/img_cache_224 \\
       --out ./result/ckpts_vp_region
   評価だけ: --eval-only --resume <ckpt>
@@ -37,7 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dataset as D  # noqa: E402
-from model import VisualPromptPilot  # noqa: E402
+from model import VisualPromptPilot, presence_score  # noqa: E402
 
 DEVICE = "cuda"
 
@@ -89,6 +89,31 @@ class VPCache:
         for c, s, e in zip(cats, starts, np.r_[starts[1:], R]):
             self.refs_of_cat[int(c)] = order[s:e]
         self.cat_names = {int(k): v for k, v in json.load(open(os.path.join(root, "categories.json"))).items()}
+        # presence のネガ (tools/build_vp_neg.py): 画像 → 写っていないカテゴリ (この split に ref があるものだけ)
+        #   neg_all_of_img は絞る前 (audio prompt はクリップのあるカテゴリで絞る)
+        self.neg_of_img: dict[int, np.ndarray] = {}
+        self.neg_all_of_img: dict[int, np.ndarray] = {}
+        npz = os.path.join(d, "neg.npz")
+        if os.path.exists(npz):
+            # NpzFile は z[key] のたびに配列全体を展開し直す: 1 回だけ読む
+            #   (ループ内で z["cats"][a:b] とすると、画像ごとに全体のコピーへのビューが残ってメモリが尽きる)
+            with np.load(npz) as z:
+                ids, off, cats = z["image_id"], z["off"], z["cats"]
+            has_ref = np.array(sorted(self.refs_of_cat), dtype=np.int64)
+            keep = np.isin(cats, has_ref)
+            for k, iid in enumerate(ids.tolist()):
+                s, e = off[k], off[k + 1]
+                self.neg_all_of_img[iid] = cats[s:e]
+                self.neg_of_img[iid] = cats[s:e][keep[s:e]]
+
+    def pick_neg(self, i: int, rng: random.Random) -> tuple[int, int]:
+        """target i の画像に写っていないカテゴリの ref → (ref の行, カテゴリ)。ネガがなければ (-1, -1)。"""
+        c = self.neg_of_img.get(int(self.t_img[i]))
+        if c is None or len(c) == 0:
+            return -1, -1
+        cat = int(c[rng.randrange(len(c))])
+        cands = self.refs_of_cat[cat]
+        return int(cands[rng.randrange(len(cands))]), cat
 
     def pick_ref(self, i: int, rng: random.Random) -> int:
         cands = self.refs_of_cat[int(self.t_cat[i])]
@@ -107,8 +132,8 @@ class VPDataset(Dataset):
               "crop_sq" = 同 --square (縦横比を保った正方形の切り出し)"""
 
     def __init__(self, cache: VPCache, img_size: int = 224, fixed_ref: bool = False, seed: int = 0,
-                 ref_mode: str = "full", ref_size: int = 112):
-        self.c, self.fixed, self.seed = cache, fixed_ref, seed
+                 ref_mode: str = "full", ref_size: int = 112, with_neg: bool = False):
+        self.c, self.fixed, self.seed, self.with_neg = cache, fixed_ref, seed, with_neg
         self.tf = D._full_img_transform(img_size)
         self.ref_mode = ref_mode
         self.ref_tf = D._full_img_transform(ref_size)
@@ -145,12 +170,21 @@ class VPDataset(Dataset):
         dist = cov / cov.sum().clamp(min=1e-8)
         rng = self._rng(i)
         j = self.c.pick_ref(i, rng)
+        ref, box = self.prep_ref(j, rng)
+        if not self.with_neg:
+            return self.tf(img), ref, box, dist, i
+        # presence のネガ: 同じ target 画像に、写っていないカテゴリの ref を入れる
+        jn, cn = self.c.pick_neg(i, rng)
+        ref_n, box_n = self.prep_ref(jn, rng) if jn >= 0 else (ref, box)
+        return self.tf(img), ref, box, dist, i, ref_n, box_n, float(jn >= 0), cn
+
+    def prep_ref(self, j: int, rng: random.Random) -> tuple:
         ref, box = self.load_ref(j)
         ref = self.ref_tf(ref)
         if not self.fixed and rng.random() < 0.5:
             ref = ref.flip(-1)
             box = torch.stack([1 - box[2], box[1], 1 - box[0], box[3]])
-        return self.tf(img), ref, box, dist, i
+        return ref, box
 
 
 # ─── 評価 ──────────────────────────────────────────────────────────────────────
@@ -180,12 +214,34 @@ class VPMetrics:
                 "ahp": torch.cat(self.ahp).tolist()}
 
 
+def presence_loss(s_pos: torch.Tensor, s_neg: torch.Tensor, has_neg: torch.Tensor) -> torch.Tensor:
+    """BCE(σ(s), y): ポジ (y=1) 全部 + ネガ (y=0、has_neg のものだけ) の平均。"""
+    s = torch.cat([s_pos, s_neg]).float()
+    y = torch.cat([torch.ones_like(s_pos), torch.zeros_like(s_neg)]).float()
+    w = torch.cat([torch.ones_like(s_pos), has_neg]).float()
+    return (F.binary_cross_entropy_with_logits(s, y, reduction="none") * w).sum() / w.sum()
+
+
+def presence_metrics(s_pos: np.ndarray, s_neg: np.ndarray) -> dict:
+    """ポジ / ネガの presence スコア → BCE、AUROC、s > 0 の正解率 (全体 / ポジ / ネガ)。"""
+    from train import auroc
+    s = torch.from_numpy(np.concatenate([s_pos, s_neg])).float()
+    y = torch.cat([torch.ones(len(s_pos)), torch.zeros(len(s_neg))])
+    return {"bce": float(F.binary_cross_entropy_with_logits(s, y)), "auroc": auroc(s_pos, s_neg),
+            "acc": float(((s.numpy() > 0) == (y.numpy() == 1)).mean()),
+            "acc_pos": float((s_pos > 0).mean()), "acc_neg": float((s_neg <= 0).mean()),
+            "n_pos": len(s_pos), "n_neg": len(s_neg)}
+
+
 @torch.no_grad()
-def evaluate(model, loader, metrics: VPMetrics) -> dict:
+def evaluate(model, loader, metrics: VPMetrics, presence_weight: float = 0.0) -> dict:
+    """with_neg の loader なら presence も評価し、loss = heat の CE + presence_weight · BCE にする。"""
     model.eval()
     metrics.reset()
     tot, n = 0.0, 0
-    for img, ref, box, dist, idx in loader:
+    s_pos, s_neg = [], []
+    for b in loader:
+        img, ref, box, dist, idx = b[:5]
         img, ref, box, dist = (t.to(DEVICE, non_blocking=True) for t in (img, ref, box, dist))
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = model(img, ref, box)
@@ -193,26 +249,55 @@ def evaluate(model, loader, metrics: VPMetrics) -> dict:
         tot += -(dist * F.log_softmax(logits, -1)).sum(-1).sum().item()
         n += len(img)
         metrics.update(logits.softmax(-1), idx)
-    return {"loss": tot / n, **metrics.result()}
+        if len(b) > 5:
+            ref_n, box_n, has_n = b[5].to(DEVICE), b[6].to(DEVICE), b[7].bool()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                ln = model(img, ref_n, box_n).float()
+            s_pos.append(presence_score(logits, model.base.presence_topk).cpu())
+            s_neg.append(presence_score(ln, model.base.presence_topk).cpu()[has_n])
+    r = {"heat_loss": tot / n, **metrics.result()}
+    if s_pos:
+        r["presence"] = presence_metrics(torch.cat(s_pos).numpy(), torch.cat(s_neg).numpy())
+    r["loss"] = r["heat_loss"] + presence_weight * r.get("presence", {}).get("bce", 0.0)
+    return r
 
 
 @torch.no_grad()
-def evaluate_text(base, loader, cache: VPCache, metrics: VPMetrics) -> dict:
-    """比較用: 同じ val target を MiniPilot のテキスト側 (プロンプト = カテゴリ名) で評価する。"""
-    from test import tiny_heatmap
+def evaluate_text(base, loader, cache: VPCache, metrics: VPMetrics, presence_weight: float = 0.0) -> dict:
+    """比較用: 同じ val target を MiniPilot のテキスト側 (プロンプト = カテゴリ名) で評価する。
+    with_neg の loader ならネガ (写っていないカテゴリの名前) で presence も評価する。"""
+    npre = base.vision_model.trunk.num_prefix_tokens
     base.eval()
     metrics.reset()
     tot, n = 0.0, 0
-    for img, _, _, dist, idx in loader:
+    s_pos, s_neg = [], []
+
+    def text_logits(img, texts):
+        f = base(img, texts)
+        return base.lin_seg_head(f[:, npre:]).squeeze(-1).float()
+
+    for b in loader:
+        img, _, _, dist, idx = b[:5]
         img, dist = img.to(DEVICE, non_blocking=True), dist.to(DEVICE)
         texts = [cache.cat_names[int(cache.t_cat[i])] for i in idx.tolist()]
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            heat = tiny_heatmap(base, img, texts)
-        heat = heat.float()
+            logits = text_logits(img, texts)
+        heat = logits.softmax(-1)
         tot += -(dist * heat.clamp(min=1e-12).log()).sum(-1).sum().item()
         n += len(img)
         metrics.update(heat, idx)
-    return {"loss": tot / n, **metrics.result()}
+        if len(b) > 5:
+            has_n, cn = b[7].bool(), b[8].tolist()
+            ntexts = [cache.cat_names[c] if c >= 0 else t for c, t in zip(cn, texts)]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                ln = text_logits(img, ntexts)
+            s_pos.append(presence_score(logits, base.presence_topk).cpu())
+            s_neg.append(presence_score(ln, base.presence_topk).cpu()[has_n])
+    r = {"heat_loss": tot / n, **metrics.result()}
+    if s_pos:
+        r["presence"] = presence_metrics(torch.cat(s_pos).numpy(), torch.cat(s_neg).numpy())
+    r["loss"] = r["heat_loss"] + presence_weight * r.get("presence", {}).get("bce", 0.0)
+    return r
 
 
 # ─── モデル ────────────────────────────────────────────────────────────────────
@@ -227,7 +312,7 @@ def build_model(args) -> VisualPromptPilot:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--base-ckpt", default="./result/ckpts_minipilot_steervit_distill_gcafix_deep6_h8_mlp_mask/best_model.pth")
+    p.add_argument("--base-ckpt", default="./result/ckpts_minipilot_presence/best_model.pth")
     p.add_argument("--vp-cache", default="/data2/kato/dataset/vp_cache_coco", help="カンマ区切りで複数可")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
     p.add_argument("--out", default="./result/ckpts_vp_yoloe")
@@ -245,6 +330,9 @@ def main():
     p.add_argument("--ref-mode", choices=["full", "crop", "crop_sq"], default="full",
                    help="full = 参照画像の全体 / crop = bbox の切り出し (tools/build_vp_crops.py)")
     p.add_argument("--ref-size", type=int, default=None, help="参照の入力解像度 (既定: full 224 / crop 112)")
+    p.add_argument("--presence-weight", type=float, default=0.0,
+                   help=">0 で presence も学習: loss = CE + w · BCE(σ(log mean exp z), y)。ネガは tools/build_vp_neg.py")
+    p.add_argument("--neg-ratio", type=float, default=0.5, help="バッチのポジ 1 件あたりのネガの件数")
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
@@ -271,8 +359,10 @@ def main():
         D.set_image_cache(args.img_cache)
     roots = [r for r in args.vp_cache.split(",") if r]
     names = [os.path.basename(r.rstrip("/")).replace("vp_cache_", "") for r in roots]
+    pw = args.presence_weight
     tr_ds = torch.utils.data.ConcatDataset(
-        [VPDataset(VPCache(r, "train"), ref_mode=args.ref_mode, ref_size=args.ref_size) for r in roots])
+        [VPDataset(VPCache(r, "train"), ref_mode=args.ref_mode, ref_size=args.ref_size, with_neg=pw > 0)
+         for r in roots])
     if args.max_train:
         tr_ds = torch.utils.data.Subset(tr_ds, random.Random(0).sample(range(len(tr_ds)), args.max_train))
     tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers,
@@ -280,7 +370,8 @@ def main():
     vals = []   # (name, cache, loader, metrics)
     for name, r in zip(names, roots):
         vc = VPCache(r, "val")
-        vd = VPDataset(vc, fixed_ref=True, seed=0, ref_mode=args.ref_mode, ref_size=args.ref_size)
+        vd = VPDataset(vc, fixed_ref=True, seed=0, ref_mode=args.ref_mode, ref_size=args.ref_size,
+                       with_neg=pw > 0 or (args.eval_only or args.text_baseline) and len(vc.neg_of_img) > 0)
         vals.append((name, vc, DataLoader(vd, batch_size=args.batch_size, shuffle=False,
                                           num_workers=args.num_workers, pin_memory=True), VPMetrics(vc)))
 
@@ -290,8 +381,13 @@ def main():
         return {"loss": float(np.mean([r["loss"] for r in res.values()])), "per_source": res}
 
     def fmt(r) -> str:
-        return "  ".join(f"{k}: loss={v['loss']:.4f} PA={v['pa']:.2f} AHP={v['ahp']:.2f}"
-                         for k, v in r["per_source"].items())
+        def one(v):
+            s = f"loss={v['loss']:.4f} PA={v['pa']:.2f} AHP={v['ahp']:.2f}"
+            if "presence" in v:
+                q = v["presence"]
+                s += f" | bce={q['bce']:.4f} auroc={q['auroc']:.4f} acc={q['acc']:.4f}"
+            return s
+        return "  ".join(f"{k}: {one(v)}" for k, v in r["per_source"].items())
 
     def dump(prefix):
         for name, _, _, vm in vals:
@@ -314,9 +410,9 @@ def main():
 
     if args.text_baseline or args.eval_only:
         if args.text_baseline:
-            res = eval_all(lambda vc, vl, vm: evaluate_text(model.base, vl, vc, vm))
+            res = eval_all(lambda vc, vl, vm: evaluate_text(model.base, vl, vc, vm, pw))
         else:
-            res = eval_all(lambda vc, vl, vm: evaluate(model, vl, vm))
+            res = eval_all(lambda vc, vl, vm: evaluate(model, vl, vm, pw))
         log(f"[{'text baseline' if args.text_baseline else 'eval'}] mean loss={res['loss']:.4f}  {fmt(res)}")
         dump("eval_text" if args.text_baseline else "eval_vp")
         return
@@ -337,22 +433,39 @@ def main():
         opt.load_state_dict(ck["opt_state"])
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
-        t0, run, n = time.time(), 0.0, 0
-        for step, (img, ref, box, dist, _) in enumerate(tr_loader, 1):
-            img, ref, box, dist = (t.to(DEVICE, non_blocking=True) for t in (img, ref, box, dist))
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = model(img, ref, box)
-            loss = -(dist * F.log_softmax(logits.float(), -1)).sum(-1).mean()
+        t0, run, run_p, n = time.time(), 0.0, 0.0, 0
+        for step, b in enumerate(tr_loader, 1):
+            img, ref, box, dist = (t.to(DEVICE, non_blocking=True) for t in b[:4])
+            B = len(img)
+            if pw > 0:
+                # ネガ: バッチの先頭 neg_ratio·B 件の画像に、写っていないカテゴリの ref を入れたもの
+                k = int(B * args.neg_ratio)
+                ref_n, box_n, has_n = (t[:k].to(DEVICE, non_blocking=True) for t in b[5:8])
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits_all = model(torch.cat([img, img[:k]]), torch.cat([ref, ref_n]),
+                                       torch.cat([box, box_n]))
+                logits_all = logits_all.float()
+                logits = logits_all[:B]
+                s = presence_score(logits_all, model.base.presence_topk)
+                pres = presence_loss(s[:B], s[B:], has_n)
+            else:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits = model(img, ref, box)
+                pres = torch.zeros((), device=DEVICE)
+            heat = -(dist * F.log_softmax(logits.float(), -1)).sum(-1).mean()
+            loss = heat + pw * pres
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             sched.step()
-            run += loss.item() * len(img)
-            n += len(img)
+            run += heat.item() * B
+            run_p += pres.item() * B
+            n += B
             if step % 100 == 0:
-                print(f"  [train] {step}/{steps_per_epoch}  loss={run / n:.4f}  {time.time() - t0:.0f}s", flush=True)
-        r = eval_all(lambda vc, vl, vm: evaluate(model, vl, vm))
+                print(f"  [train] {step}/{steps_per_epoch}  loss={run / n:.4f}"
+                      + (f"  pres={run_p / n:.4f}" if pw > 0 else "") + f"  {time.time() - t0:.0f}s", flush=True)
+        r = eval_all(lambda vc, vl, vm: evaluate(model, vl, vm, pw))
         gates = {k: round(m.gate.tanh().item(), 3) for k, m in model.vp_gca.items()} \
             if isinstance(model.vp_gca, torch.nn.ModuleDict) else {}
         log(f"[{epoch:3d}/{args.epochs}] train={run / n:.4f}  val={r['loss']:.4f}  {fmt(r)}  "

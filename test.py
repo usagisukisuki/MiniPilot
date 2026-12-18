@@ -640,6 +640,8 @@ def load_tiny(
     sv.eval()
     for p in sv.parameters():
         p.requires_grad_(False)
+    # presence のスコアの定義 (model.presence_score の topk)。旧チェックポイントは 0 = 全パッチ
+    sv.presence_topk = int(train_args.get("presence_topk") or 0)
     return sv
 
 

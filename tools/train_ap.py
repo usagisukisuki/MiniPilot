@@ -33,8 +33,8 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dataset as D  # noqa: E402
-from model import AudioPromptPilot  # noqa: E402
-from train_vp import VPCache, patch_masks  # noqa: E402
+from model import AudioPromptPilot, presence_score  # noqa: E402
+from train_vp import VPCache, patch_masks, presence_loss, presence_metrics  # noqa: E402
 
 DEVICE = "cuda"
 
@@ -55,6 +55,22 @@ class APCache:
         self.tok_len = np.load(os.path.join(root, "tok_len.npy")).astype(np.int64)
         self.vp = {(si, sp): VPCache(r, sp) for si, r in enumerate(self.meta["sources"].values())
                    for sp in ("train", "val")}
+        # (source 番号, そのキャッシュのカテゴリ ID) → 音声のカテゴリ番号
+        src_idx = {s: si for si, s in enumerate(self.meta["sources"])}
+        self.cat_of_src = {(src_idx[c["source"]], int(c["cat_id"])): k for k, c in enumerate(self.cats)}
+
+    def neg_cats(self, split: str, image_id: int) -> list[int]:
+        """その画像に写っていない音声カテゴリ。LVIS の画像は COCO の画像なので、どの source の
+        ネガ一覧 (tools/build_vp_neg.py) も同じ画像 ID で引ける。"""
+        out = set()
+        for (si, sp), vc in self.vp.items():
+            if sp != split:
+                continue
+            for c in vc.neg_all_of_img.get(image_id, ()):
+                k = self.cat_of_src.get((si, int(c)))
+                if k is not None:
+                    out.add(k)
+        return sorted(out)
 
     def clips_of(self, split: str) -> dict[int, np.ndarray]:
         idx = np.flatnonzero(self.clip_split == split)
@@ -71,8 +87,9 @@ class APDataset(Dataset):
     val / eval: target ごとにクリップを固定 (clip_split のクリップから seed で選ぶ)。"""
 
     def __init__(self, c: APCache, split: str, clip_split: str, epoch_size: int | None = None,
-                 cat_power: float = 0.5, seed: int = 0, img_size: int = 224, crop_min: float = 1.0):
-        self.c, self.split, self.seed, self.crop_min = c, split, seed, crop_min
+                 cat_power: float = 0.5, seed: int = 0, img_size: int = 224, crop_min: float = 1.0,
+                 with_neg: bool = False):
+        self.c, self.split, self.seed, self.crop_min, self.with_neg = c, split, seed, crop_min, with_neg
         self.src, self.idx, self.cat = c.targets(split)
         self.clips = c.clips_of(clip_split)
         self.train = epoch_size is not None
@@ -103,16 +120,31 @@ class APDataset(Dataset):
         img, _ = D._load_rgb(vc.paths[ti])
         cov = torch.from_numpy(vc.cov[ti].astype(np.float32))
         dist = cov / cov.sum().clamp(min=1e-8)
+        tok, n = self.load_tok(j, i, 7)
+        if not self.with_neg:
+            return self.tf(img), tok, n, dist, t
+        # presence のネガ: 同じ画像に、写っていないカテゴリのクリップを入れる
+        seed = self.seed * 1_000_003 + i if not self.train else torch.initial_seed() * 1_000_003 + i + 11
+        rng = np.random.default_rng(seed % 2 ** 63)
+        cands = [k for k in self.c.neg_cats(self.split, int(vc.t_img[ti])) if len(self.clips[k])]
+        if cands:
+            kn = int(cands[rng.integers(len(cands))])
+            tok_n, n_n = self.load_tok(int(rng.choice(self.clips[kn])), i, 13)
+        else:
+            kn, tok_n, n_n = -1, tok, n
+        return self.tf(img), tok, n, dist, t, tok_n, n_n, float(kn >= 0), kn
+
+    def load_tok(self, j: int, i: int, salt: int) -> tuple[torch.Tensor, int]:
         tok = np.asarray(self.c.tok[j], dtype=np.float32)
         n = int(self.c.tok_len[j])
         if self.train and self.crop_min < 1.0 and n > 2:
             # 時間方向のランダムな区間 (長さ = 元の crop_min〜1 倍、最低 2 トークン) だけを使う
-            rng = np.random.default_rng((torch.initial_seed() * 1_000_003 + i + 7) % 2 ** 63)
+            rng = np.random.default_rng((torch.initial_seed() * 1_000_003 + i + salt) % 2 ** 63)
             m = int(rng.integers(max(2, math.ceil(n * self.crop_min)), n + 1))
             s = int(rng.integers(0, n - m + 1))
             tok = np.concatenate([tok[s:s + m], np.zeros_like(tok[m:])])
             n = m
-        return self.tf(img), torch.from_numpy(tok), n, dist, t
+        return torch.from_numpy(tok), n
 
 
 # ─── 評価 ──────────────────────────────────────────────────────────────────────
@@ -161,44 +193,80 @@ class APMetrics:
                 "ahp": torch.cat(self.ahp).tolist()}
 
 
+def _with_presence(r: dict, s_pos: list, s_neg: list, presence_weight: float) -> dict:
+    """heat の loss (カテゴリ平均) を heat_loss に移し、presence があれば loss = heat_loss + w · BCE にする。"""
+    r["heat_loss"] = r["loss"]
+    if s_pos:
+        r["presence"] = presence_metrics(torch.cat(s_pos).numpy(), torch.cat(s_neg).numpy())
+    r["loss"] = r["heat_loss"] + presence_weight * r.get("presence", {}).get("bce", 0.0)
+    return r
+
+
 @torch.no_grad()
-def evaluate(model, loader, metrics: APMetrics) -> dict:
+def evaluate(model, loader, metrics: APMetrics, presence_weight: float = 0.0) -> dict:
     model.eval()
     metrics.reset()
-    for img, tok, tlen, dist, idx in loader:
+    s_pos, s_neg = [], []
+    for b in loader:
+        img, tok, tlen, dist, idx = b[:5]
         img, tok, tlen, dist = (t.to(DEVICE, non_blocking=True) for t in (img, tok, tlen, dist))
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = model(img, tok, tlen)
         logp = F.log_softmax(logits.float(), -1)
         metrics.update(logp.exp(), -(dist * logp).sum(-1), idx)
-    return metrics.result()
+        if len(b) > 5:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                ln = model(img, b[5].to(DEVICE), b[6].to(DEVICE)).float()
+            s_pos.append(presence_score(logits.float(), model.base.presence_topk).cpu())
+            s_neg.append(presence_score(ln, model.base.presence_topk).cpu()[b[7].bool()])
+    return _with_presence(metrics.result(), s_pos, s_neg, presence_weight)
 
 
 @torch.no_grad()
-def evaluate_text(base, loader, names: list, cat: np.ndarray, metrics: APMetrics) -> dict:
-    """比較用: 同じ val target を MiniPilot のテキスト側 (プロンプト = カテゴリ名) で評価する。"""
-    from test import tiny_heatmap
+def evaluate_text(base, loader, names: list, cat: np.ndarray, metrics: APMetrics,
+                  presence_weight: float = 0.0) -> dict:
+    """比較用: 同じ val target を MiniPilot のテキスト側 (プロンプト = カテゴリ名) で評価する。
+    with_neg の loader ならネガ (写っていないカテゴリの名前) で presence も評価する。"""
+    npre = base.vision_model.trunk.num_prefix_tokens
     base.eval()
     metrics.reset()
-    for img, _, _, dist, idx in loader:
+    s_pos, s_neg = [], []
+
+    def text_logits(img, texts):
+        f = base(img, texts)
+        return base.lin_seg_head(f[:, npre:]).squeeze(-1).float()
+
+    for b in loader:
+        img, _, _, dist, idx = b[:5]
         img, dist = img.to(DEVICE, non_blocking=True), dist.to(DEVICE)
         texts = [names[int(cat[i])] for i in idx.tolist()]
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            heat = tiny_heatmap(base, img, texts).float()
+            logits = text_logits(img, texts)
+        heat = logits.softmax(-1)
         metrics.update(heat, -(dist * heat.clamp(min=1e-12).log()).sum(-1), idx)
-    return metrics.result()
+        if len(b) > 5:
+            ntexts = [names[k] if k >= 0 else t for k, t in zip(b[8].tolist(), texts)]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                ln = text_logits(img, ntexts)
+            s_pos.append(presence_score(logits, base.presence_topk).cpu())
+            s_neg.append(presence_score(ln, base.presence_topk).cpu()[b[7].bool()])
+    return _with_presence(metrics.result(), s_pos, s_neg, presence_weight)
 
 
 def fmt(r: dict) -> str:
-    return (f"loss={r['loss']:.4f}  PA={r['pa']:.2f} AHP={r['ahp']:.2f}  "
-            f"macro PA={r['pa_macro']:.2f} AHP={r['ahp_macro']:.2f}")
+    s = (f"loss={r['loss']:.4f}  PA={r['pa']:.2f} AHP={r['ahp']:.2f}  "
+         f"macro PA={r['pa_macro']:.2f} AHP={r['ahp_macro']:.2f}")
+    if "presence" in r:
+        q = r["presence"]
+        s += f"  | bce={q['bce']:.4f} auroc={q['auroc']:.4f} acc={q['acc']:.4f}"
+    return s
 
 
 # ─── 学習 ──────────────────────────────────────────────────────────────────────
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--base-ckpt", default="./result/ckpts_minipilot_steervit_distill_gcafix_deep6_h8_mlp_mask/best_model.pth")
+    p.add_argument("--base-ckpt", default="./result/ckpts_minipilot_presence/best_model.pth")
     p.add_argument("--ap-cache", default="/data2/kato/dataset/ap_cache_fsd50k")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
     p.add_argument("--out", default="./result/ckpts_ap_mn10")
@@ -211,6 +279,9 @@ def main():
     p.add_argument("--n-null", type=int, default=4)
     p.add_argument("--crop-min", type=float, default=1.0,
                    help="学習時に音声トークン列から切り出す区間の最短長 (元の長さに対する割合)。1.0 = 切り出さない")
+    p.add_argument("--presence-weight", type=float, default=0.0,
+                   help=">0 で presence も学習: loss = CE + w · BCE(σ(log mean exp z), y)。ネガは tools/build_vp_neg.py")
+    p.add_argument("--neg-ratio", type=float, default=0.5, help="バッチのポジ 1 件あたりのネガの件数")
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--num-workers", type=int, default=12)
     p.add_argument("--seed", type=int, default=42)
@@ -239,7 +310,9 @@ def main():
         return DataLoader(ds, batch_size=args.batch_size, shuffle=shuffle, num_workers=args.num_workers,
                           pin_memory=True, drop_last=shuffle)
 
-    va_ds = APDataset(cache, "val", "val", seed=0)
+    pw = args.presence_weight
+    has_neg = any(len(vc.neg_all_of_img) for vc in cache.vp.values())
+    va_ds = APDataset(cache, "val", "val", seed=0, with_neg=pw > 0 or (args.eval_only or args.text_baseline) and has_neg)
     va_loader, va_metrics = loader(va_ds, False), APMetrics(va_ds)
 
     from test import load_tiny
@@ -254,7 +327,7 @@ def main():
                   open(os.path.join(args.out, "logs", f"{name}.json"), "w"), indent=1)
 
     if args.text_baseline:
-        r = evaluate_text(model.base, va_loader, cache.names, va_ds.cat, va_metrics)
+        r = evaluate_text(model.base, va_loader, cache.names, va_ds.cat, va_metrics, pw)
         log(f"[text baseline] {fmt(r)}")
         dump("eval_text", r, va_metrics)
         return
@@ -268,15 +341,15 @@ def main():
 
     if args.eval_only:
         for name, clip_split in (("val", "val"), ("eval", "eval")):
-            ds = APDataset(cache, "val", clip_split, seed=0)
+            ds = APDataset(cache, "val", clip_split, seed=0, with_neg=has_neg)
             m = APMetrics(ds)
-            r = evaluate(model, loader(ds, False), m)
+            r = evaluate(model, loader(ds, False), m, pw)
             log(f"[{name} clips] {fmt(r)}")
             dump(f"eval_ap_{name}", r, m)
         return
 
     tr_ds = APDataset(cache, "train", "train", epoch_size=args.epoch_size, cat_power=args.cat_power,
-                      crop_min=args.crop_min)
+                      crop_min=args.crop_min, with_neg=pw > 0)
     tr_loader = loader(tr_ds, True)
     log(f"train targets={len(tr_ds.idx):,}  epoch={len(tr_ds):,} samples  "
         f"cat p: {', '.join(f'{n}={q:.3f}' for n, q in zip(cache.names, tr_ds.cat_p))}")
@@ -297,22 +370,39 @@ def main():
 
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
-        t0, run, n = time.time(), 0.0, 0
-        for step, (img, tok, tlen, dist, _) in enumerate(tr_loader, 1):
-            img, tok, tlen, dist = (t.to(DEVICE, non_blocking=True) for t in (img, tok, tlen, dist))
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = model(img, tok, tlen)
-            loss = -(dist * F.log_softmax(logits.float(), -1)).sum(-1).mean()
+        t0, run, run_p, n = time.time(), 0.0, 0.0, 0
+        for step, b in enumerate(tr_loader, 1):
+            img, tok, tlen, dist = (t.to(DEVICE, non_blocking=True) for t in b[:4])
+            B = len(img)
+            if pw > 0:
+                # ネガ: バッチの先頭 neg_ratio·B 件の画像に、写っていないカテゴリのクリップを入れたもの
+                k = int(B * args.neg_ratio)
+                tok_n, tlen_n, has_n = (t[:k].to(DEVICE, non_blocking=True) for t in b[5:8])
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits_all = model(torch.cat([img, img[:k]]), torch.cat([tok, tok_n]),
+                                       torch.cat([tlen, tlen_n]))
+                logits_all = logits_all.float()
+                logits = logits_all[:B]
+                s = presence_score(logits_all, model.base.presence_topk)
+                pres = presence_loss(s[:B], s[B:], has_n)
+            else:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits = model(img, tok, tlen)
+                pres = torch.zeros((), device=DEVICE)
+            heat = -(dist * F.log_softmax(logits.float(), -1)).sum(-1).mean()
+            loss = heat + pw * pres
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             sched.step()
-            run += loss.item() * len(img)
-            n += len(img)
+            run += heat.item() * B
+            run_p += pres.item() * B
+            n += B
             if step % 100 == 0:
-                print(f"  [train] {step}/{steps_per_epoch}  loss={run / n:.4f}  {time.time() - t0:.0f}s", flush=True)
-        r = evaluate(model, va_loader, va_metrics)
+                print(f"  [train] {step}/{steps_per_epoch}  loss={run / n:.4f}"
+                      + (f"  pres={run_p / n:.4f}" if pw > 0 else "") + f"  {time.time() - t0:.0f}s", flush=True)
+        r = evaluate(model, va_loader, va_metrics, pw)
         gates = {k: round(m.gate.tanh().item(), 3) for k, m in model.ap_gca.items()}
         log(f"[{epoch:3d}/{args.epochs}] train={run / n:.4f}  val {fmt(r)}  "
             f"lr={sched.get_last_lr()[0]:.2e}  {time.time() - t0:.0f}s  gates={gates}")

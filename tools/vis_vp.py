@@ -5,7 +5,7 @@ vis_vp.py - visual prompt 版 MiniPilot のヒートマップを val2017 のサ�
 対象画像の緑枠 = そのカテゴリの GT bbox、× = ヒートマップの argmax (緑 = 当たり、赤 = 外れ)。
 
 使い方:
-  bash tools/run_gpu0.sh tools/vis_vp.py --ckpt result/ckpts_vp_region/best_model.pth --out analysis/vp
+  bash tools/run_gpu0.sh tools/vis_vp.py --ckpt result/ckpts_vp_mix_crop112_presence/best_model.pth --out analysis/vp
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def overlay(ax, img: Image.Image, heat: np.ndarray, boxes, title: str, hit: bool
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", default="./result/ckpts_vp_region/best_model.pth")
+    p.add_argument("--ckpt", default="./result/ckpts_vp_mix_crop112_presence/best_model.pth")
     p.add_argument("--vp-cache", default="/data2/kato/dataset/vp_cache_coco")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
     p.add_argument("--out", default="./analysis/vp")

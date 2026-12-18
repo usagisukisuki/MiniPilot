@@ -7,7 +7,7 @@ vis_ap.py - audio prompt 版 MiniPilot のヒートマップを可視化する (
 サンプルはカテゴリごとに --per-cat 個 (person が val target の半分近くを占めるため)。
 
 使い方:
-  bash tools/run_gpu0.sh tools/vis_ap.py --ckpt result/ckpts_ap_mn10_crop/best_model.pth --out analysis/ap
+  bash tools/run_gpu0.sh tools/vis_ap.py --ckpt result/ckpts_ap_mn10_crop_presence/best_model.pth --out analysis/ap
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from vis_vp import overlay  # noqa: E402
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", default="./result/ckpts_ap_mn10_crop/best_model.pth")
+    p.add_argument("--ckpt", default="./result/ckpts_ap_mn10_crop_presence/best_model.pth")
     p.add_argument("--ap-cache", default="/data2/kato/dataset/ap_cache_fsd50k")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
     p.add_argument("--out", default="./analysis/ap")

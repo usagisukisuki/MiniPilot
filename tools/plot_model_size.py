@@ -18,7 +18,7 @@ PARAMS_M = (464.4, 49.9)       # 全パラメータ (M)
 FLOPS_G  = (135.76, 10.74)     # B=1、SteerViT 336px / MiniPilot 224px
 # 9 セット (RefCOCO val/testA/testB, RefCOCO+ val/testA/testB, RefCOCOg val, VG val, GQA val) の PA
 PA_STEERVIT  = (87.9, 89.6, 85.3, 80.4, 86.3, 74.3, 84.2, 71.1, 53.0)
-PA_MINIPILOT = (90.501, 92.101, 88.950, 80.315, 86.076, 74.249, 85.154, 72.928, 58.667)
+PA_MINIPILOT = (91.262, 92.709, 88.785, 80.920, 86.987, 73.693, 84.998, 73.080, 58.961)
 
 BG, INK, BASE = "#FCFCFA", "#0B0B0B", "#D6D5D0"
 GRAY, ACCENT, ACCENT_DARK = "#CAC9C4", "#15B8A6", "#0F766E"

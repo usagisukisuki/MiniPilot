@@ -14,6 +14,7 @@ model.py - TinySteerViT + HeatmapSoftCELoss
 
 from __future__ import annotations
 
+import math
 import types
 
 import torch
@@ -882,6 +883,19 @@ class AudioPromptPilot(nn.Module):
         return {k: v for k, v in self.state_dict().items() if not k.startswith("base.")}
 
 
+def presence_score(logits: torch.Tensor, topk: int = 0) -> torch.Tensor:
+    """パッチのロジット (B, N) → 画像全体の「写っている」スコア (B,) = log mean exp(z)。
+    σ(score) が写っている確率。softmax の損失はロジットの全体の高さに無関係なので、高さはこれで決める。
+    topk > 0 なら上位 topk パッチだけの log mean exp。全パッチの平均だと小さい物体ほど物体のロジットを
+    高く上げる必要があり (+ log(1/面積))、CE が物体と背景の差を保つので背景まで底上げされる。上位だけなら
+    物体の面積によらず、背景には presence の勾配がかからない。
+    モデルの属性 presence_topk (train.py の --presence-topk、test.load_tiny が ckpt から設定) を渡す。"""
+    z = logits.float()
+    if topk and topk < z.shape[-1]:
+        z = z.topk(topk, dim=-1).values
+    return torch.logsumexp(z, dim=-1) - math.log(z.shape[-1])
+
+
 def bbox_to_patch_dist(
     bboxes:    torch.Tensor,   # (B, 4) [x1, y1, x2, y2] in [0, 1]
     grid_size: int,
@@ -1387,6 +1401,7 @@ class HeatmapSoftCELoss(nn.Module):
 
         sp       = sf[:, self.num_prefix:, :]
         s_logits = self.sv.lin_seg_head(sp).squeeze(-1)
+        self.last_logits = s_logits          # presence の損失用 (グラフ付き)
         heatmap_loss = self._soft_ce(s_logits, teacher_soft)
 
         self.last_heatmap_loss = heatmap_loss.item()

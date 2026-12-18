@@ -15,6 +15,12 @@ train.py - TinySteerViT 学習スクリプト
   best_model.pth    : val_loss 最良チェックポイント
   vis/epoch_NNN.png : heatmap 可視化 (--vis-every で制御)
 
+presence (--presence-index): 物体が写っていない (画像, テキスト) の組も学習する。
+  s = log mean exp(z) (z: パッチのロジット) を「写っている」スコアとし、
+  L = L_heat (通常のデータ) + w · BCE(σ(s), y) (通常のデータ y=1 + PresenceDataset のポジ / ネガ)。
+  L_heat は z の全体の高さに無関係なので、高さは BCE だけが決める。
+  best_model は val_loss (L_heat) + w · val の BCE (COCO val2017 の固定の組) で選ぶ。
+
 使用例:
   python train.py --dataset refcoco
   python train.py --dataset all --vision-encoder dinov3_vits --text-encoder minilm-l6 \\
@@ -45,8 +51,9 @@ import torch.nn.functional as F
 from torch.amp import GradScaler, autocast
 from torchvision import transforms
 
-from dataset import build_loaders
+from dataset import PresenceDataset, PresenceValDataset, build_loaders, presence_collate
 from model import (
+    presence_score,
     HeatmapSoftCELoss,
     MultiTeacherCache,
     TeacherCache,
@@ -308,6 +315,14 @@ def parse_args():
     p.add_argument("--mask-cache", type=str, default=None,
                    help="物体マスクの被覆率キャッシュ (tools/precompute_mask.py)。教師を q·(被覆率+eps) で絞る。"
                         "--teacher steervit + --teacher-cache が必要。val loss は絞らない教師で計算する")
+    p.add_argument("--presence-index", type=str, default=None,
+                   help="presence の索引 (tools/build_presence_index.py の出力)。指定すると写っていない組も学習する")
+    p.add_argument("--presence-weight", type=float, default=0.5, help="BCE の重み w")
+    p.add_argument("--presence-topk", type=int, default=0,
+                   help="presence のスコアを上位 k パッチの log mean exp にする (0 = 全パッチ)。model.presence_score")
+    p.add_argument("--presence-batch", type=int, default=64, help="マイクロバッチごとの presence の件数")
+    p.add_argument("--presence-neg-frac", type=float, default=2 / 3, help="presence のうちネガの割合")
+    p.add_argument("--presence-expr-frac", type=float, default=0.5, help="ネガのうち表現 (RefCOCO) の割合")
     p.add_argument("--mask-eps", type=float, default=0.1,
                    help="--mask-cache でマスク外のパッチに残す重み")
 
@@ -320,10 +335,13 @@ def parse_args():
 
 def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
               use_cache=False, print_every=50, amp_dtype=torch.float32, grad_accum=1,
-              step_scheduler=None, components: dict | None = None):
-    """components に dict を渡すと、損失の内訳 (heatmap / sa / ca) のエポック平均を書き込む。"""
+              step_scheduler=None, components: dict | None = None,
+              presence_iter=None, presence_weight: float = 0.0):
+    """components に dict を渡すと、損失の内訳 (heatmap / sa / ca / pres) のエポック平均を書き込む。
+    presence_iter (学習時のみ): マイクロバッチごとに (画像, ラベル, テキスト) を 1 つ取り、
+    通常のデータ (y=1) と合わせた BCE(σ(s), y) を presence_weight 倍して足す。"""
     sv.train(train)
-    comp_sums    = {"heatmap": 0.0, "sa": 0.0, "ca": 0.0, "mid": 0.0}
+    comp_sums    = {"heatmap": 0.0, "sa": 0.0, "ca": 0.0, "mid": 0.0, "pres": 0.0}
     total_loss   = 0.0
     n_batches    = 0
     n_nan        = 0
@@ -349,6 +367,17 @@ def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
         with autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
             loss = heatmap_crit(full_imgs, list(texts), bboxes=bboxes, sample_ids=sample_ids,
                                 compute_attn=train)
+            pres_loss = None
+            if train and presence_iter is not None:
+                p_imgs, p_y, p_texts = next(presence_iter)
+                p_imgs = p_imgs.to(device, non_blocking=True)
+                p_feats = sv(p_imgs, list(p_texts))
+                p_logits = sv.lin_seg_head(p_feats[:, heatmap_crit.num_prefix:]).squeeze(-1)
+                k = getattr(sv, "presence_topk", 0)
+                s = torch.cat([presence_score(heatmap_crit.last_logits, k), presence_score(p_logits, k)])
+                y = torch.cat([torch.ones(len(texts), device=device), p_y.to(device)])
+                pres_loss = F.binary_cross_entropy_with_logits(s, y)
+                loss = loss + presence_weight * pres_loss
         if torch.isnan(loss) or torch.isinf(loss):
             n_nan += 1
             if n_nan <= 5:
@@ -382,17 +411,56 @@ def run_epoch(sv, heatmap_crit, loader, optimizer, scaler, device, train,
         comp_sums["sa"]      += heatmap_crit.last_sa_loss
         comp_sums["ca"]      += heatmap_crit.last_ca_loss
         comp_sums["mid"]     += heatmap_crit.last_mid_loss
+        if pres_loss is not None:
+            comp_sums["pres"] += pres_loss.item()
         if n_batches % print_every == 0 or n_batches == n_total:
             elapsed = time.time() - t0
             avg_loss = total_loss / n_batches
             nan_info = f"  nan_skipped={n_nan}" if n_nan > 0 else ""
+            pres_info = f"  pres={comp_sums['pres'] / n_batches:.4f}" if presence_iter is not None and train else ""
             print(
-                f"  [{phase}] {n_batches:4d}/{n_total}  loss={avg_loss:.4f}  {elapsed:.0f}s{nan_info}",
+                f"  [{phase}] {n_batches:4d}/{n_total}  loss={avg_loss:.4f}{pres_info}  {elapsed:.0f}s{nan_info}",
                 flush=True,
             )
     if components is not None:
         components.update({k: v / max(n_batches, 1) for k, v in comp_sums.items()})
     return total_loss / max(n_batches, 1)
+
+
+def auroc(pos: np.ndarray, neg: np.ndarray) -> float:
+    """ポジのスコアがネガより高い組の割合 (同点は 0.5)。"""
+    allv = np.concatenate([pos, neg])
+    order = allv.argsort(kind="mergesort")
+    ranks = np.empty(len(allv))
+    ranks[order] = np.arange(1, len(allv) + 1)
+    # 同点は平均順位
+    _, inv, cnt = np.unique(allv, return_inverse=True, return_counts=True)
+    sums = np.bincount(inv, weights=ranks)
+    ranks = (sums / cnt)[inv]
+    return float((ranks[:len(pos)].sum() - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
+
+
+@torch.no_grad()
+def evaluate_presence(sv, loader, num_prefix: int, device, amp_dtype) -> dict:
+    """presence の val: BCE、AUROC (ポジ名 vs ネガ名 / ポジ名 vs ネガ表現)、s>0 の正解率。"""
+    sv.eval()
+    ss, ys = [], []
+    for imgs, y, texts in loader:
+        with autocast("cuda", enabled=amp_dtype != torch.float32, dtype=amp_dtype):
+            f = sv(imgs.to(device, non_blocking=True), list(texts))
+            z = sv.lin_seg_head(f[:, num_prefix:]).squeeze(-1)
+        ss.append(presence_score(z, getattr(sv, "presence_topk", 0)).cpu())
+        ys.append(y)
+    s, y = torch.cat(ss), torch.cat(ys)
+    kinds = np.array([it[3] for it in loader.dataset.items])
+    sn, yn = s.numpy(), y.numpy()
+    pos = sn[yn == 1]
+    return {
+        "bce":        float(F.binary_cross_entropy_with_logits(s, y)),
+        "auroc_name": auroc(pos, sn[(yn == 0) & (kinds == "name")]),
+        "auroc_expr": auroc(pos, sn[(yn == 0) & (kinds == "expr")]),
+        "acc":        float(((sn > 0) == (yn == 1)).mean()),
+    }
 
 
 # ─── メイン ───────────────────────────────────────────────────────────────────
@@ -420,6 +488,7 @@ def main():
         gca_heads=args.gca_heads,
         connector=args.connector,
     ).to(DEVICE)
+    sv.presence_topk = args.presence_topk   # model.presence_score の topk (test.load_tiny も ckpt の args から設定)
     gca_blk = getattr(sv.vision_model, "gca_blocks", None)
     logger.info(f"  GCA: padding mask={args.gca_mask}  position={args.gca_pos}  blocks={gca_blk}  "
                 f"heads={args.gca_heads}  connector={args.connector}")
@@ -513,6 +582,23 @@ def main():
     if args.vg_per_epoch or args.augment:
         logger.info(f"VG 上限/epoch: {args.vg_per_epoch}  augment: {args.augment}  "
                     f"→ train {len(train_loader.sampler):,} サンプル/epoch")
+
+    # presence: 学習はマイクロバッチごとに presence_batch 件、val は COCO val2017 の固定の組
+    presence_loader = presence_val_loader = None
+    if args.presence_index:
+        from torch.utils.data import DataLoader as _DL
+        pds = PresenceDataset(args.presence_index, n_items=len(train_loader) * args.presence_batch,
+                              full_img_size=sv.img_size, neg_frac=args.presence_neg_frac,
+                              expr_frac=args.presence_expr_frac, seed=args.seed)
+        presence_loader = _DL(pds, batch_size=args.presence_batch, shuffle=False, num_workers=args.num_workers,
+                              pin_memory=True, collate_fn=presence_collate, drop_last=True,
+                              persistent_workers=False)
+        pvds = PresenceValDataset(args.presence_index, full_img_size=sv.img_size)
+        presence_val_loader = _DL(pvds, batch_size=64, shuffle=False, num_workers=args.num_workers,
+                                  pin_memory=True, collate_fn=presence_collate)
+        logger.info(f"presence: {args.presence_index}  weight={args.presence_weight}  "
+                    f"batch={args.presence_batch}/micro  neg={args.presence_neg_frac:.2f}  "
+                    f"expr={args.presence_expr_frac:.2f}  val={len(pvds)}")
 
     # データセット別の val ローダー (ConcatDataset を分解。順序は build_loaders と同じ)
     from torch.utils.data import ConcatDataset, DataLoader
@@ -654,11 +740,17 @@ def main():
 
         # 損失の内訳は train のエポック平均を記録する (val は attn を計算せず last_* を 0 で上書きするため)
         train_comp = {}
+        p_iter = None
+        if presence_loader is not None:
+            presence_loader.dataset.set_epoch(epoch)
+            p_iter = iter(presence_loader)
         train_loss = run_epoch(sv, heatmap_crit, train_loader, optimizer, scaler, DEVICE,
                                train=True, use_cache=use_cache, amp_dtype=amp_dtype,
                                grad_accum=args.grad_accum,
                                step_scheduler=scheduler if per_step_sched else None,
-                               components=train_comp)
+                               components=train_comp,
+                               presence_iter=p_iter, presence_weight=args.presence_weight)
+        del p_iter
         if not per_step_sched:
             scheduler.step()
 
@@ -670,6 +762,11 @@ def main():
                                                train=False, use_cache=False, amp_dtype=amp_dtype)
         n_val_total = sum(len(l.dataset) for _, l in val_loaders)
         val_loss = sum(val_by_ds[n] * len(l.dataset) for n, l in val_loaders) / n_val_total
+        val_heat = val_loss
+        pres_val = None
+        if presence_val_loader is not None:
+            pres_val = evaluate_presence(sv, presence_val_loader, heatmap_crit.num_prefix, DEVICE, amp_dtype)
+            val_loss = val_heat + args.presence_weight * pres_val["bce"]
 
         elapsed = time.time() - t0
         lr_now  = optimizer.param_groups[0]["lr"]
@@ -682,6 +779,11 @@ def main():
             "lr":          round(lr_now, 8),
             "elapsed_sec": round(elapsed, 1),
         }
+        if pres_val is not None:
+            log["train_heatmap_loss"]   = round(train_comp["heatmap"], 4)
+            log["train_presence_loss"]  = round(train_comp["pres"], 4)
+            log["val_heatmap_loss"]     = round(val_heat, 4)
+            log["val_presence"]         = {k: round(v, 4) for k, v in pres_val.items()}
         if heatmap_crit.mid_sup_blocks:
             log["train_heatmap_loss"] = round(train_comp["heatmap"], 4)
             log["train_mid_loss"]     = round(train_comp["mid"], 4)
@@ -707,6 +809,9 @@ def main():
         )
         if len(val_by_ds) > 1:
             logger.info("        val: " + "  ".join(f"{k}={v:.4f}" for k, v in val_by_ds.items()))
+        if pres_val is not None:
+            logger.info(f"        presence: train={train_comp['pres']:.4f}  val heat={val_heat:.4f}  "
+                        + "  ".join(f"{k}={v:.4f}" for k, v in pres_val.items()))
 
         # 毎エポックのチェックポイント (後から PA などで最良エポックを選べるように)
         sv_keys  = [name for name, p in sv.named_parameters() if p.requires_grad]

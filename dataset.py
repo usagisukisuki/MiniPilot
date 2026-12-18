@@ -666,6 +666,85 @@ class _CappedConcatSampler(torch.utils.data.Sampler):
         return iter(allidx[torch.randperm(len(allidx), generator=g)].tolist())
 
 
+class PresenceDataset(Dataset):
+    """「写っているか」(presence) の学習用: (画像, テキスト, ラベル 1/0)。索引は tools/build_presence_index.py。
+
+    1 件ごとに学習画像を 1 枚ランダムに選び、確率 neg_frac でネガ (写っていない)、残りでポジのテキストを作る。
+      ネガ: 確率 expr_frac で RefCOCO/+/g の表現 (写っていない COCO カテゴリのもの)、それ以外はカテゴリ名
+      ポジ: 写っているカテゴリ名 (表現のポジは通常のデータが担う)
+    len は 1 epoch に使う件数 (n_items)。set_epoch で epoch ごとに選び直す。
+    """
+
+    def __init__(self, index_dir: str, n_items: int, full_img_size: int = STEERVIT_IMG_SIZE,
+                 neg_frac: float = 2 / 3, expr_frac: float = 0.5, seed: int = 0):
+        import numpy as np
+        self.full_transform = _full_img_transform(full_img_size)
+        self.vocab = json.load(open(os.path.join(index_dir, "vocab.json")))
+        entries = json.load(open(os.path.join(index_dir, "train.json")))
+        self.expr = json.load(open(os.path.join(index_dir, "expr.json")))
+        # fork した worker でコピーされないよう、リストではなく numpy 配列に詰める
+        self.paths = np.array([e[0] for e in entries])
+        pos = [e[1] for e in entries]
+        neg = [e[2] for e in entries]
+        self.pos_off = np.concatenate([[0], np.cumsum([len(x) for x in pos])]).astype(np.int64)
+        self.neg_off = np.concatenate([[0], np.cumsum([len(x) for x in neg])]).astype(np.int64)
+        self.pos = np.array([i for x in pos for i in x], dtype=np.int16)
+        self.neg = np.array([i for x in neg for i in x], dtype=np.int16)
+        self.has_expr = np.array([v in self.expr for v in self.vocab])
+        self.n_items, self.neg_frac, self.expr_frac, self.seed, self.epoch = n_items, neg_frac, expr_frac, seed, 0
+        print(f"[PresenceDataset] {len(self.paths):,} 画像  vocab={len(self.vocab)}  {n_items:,} 件/epoch")
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return self.n_items
+
+    def __getitem__(self, idx: int) -> tuple:
+        rng = random.Random(hash((self.seed, self.epoch, idx)))
+        while True:
+            k = rng.randrange(len(self.paths))
+            pos = self.pos[self.pos_off[k]:self.pos_off[k + 1]]
+            neg = self.neg[self.neg_off[k]:self.neg_off[k + 1]]
+            if rng.random() < self.neg_frac:
+                if len(neg) == 0:
+                    continue
+                label = 0.0
+                neg_e = [int(i) for i in neg if self.has_expr[i]]
+                if neg_e and rng.random() < self.expr_frac:
+                    text = rng.choice(self.expr[self.vocab[rng.choice(neg_e)]])
+                else:
+                    text = self.vocab[int(rng.choice(neg))]
+            else:
+                if len(pos) == 0:
+                    continue
+                label, text = 1.0, self.vocab[int(rng.choice(pos))]
+            break
+        img, _ = _load_rgb(str(self.paths[k]))
+        return self.full_transform(img), torch.tensor(label), text
+
+
+class PresenceValDataset(Dataset):
+    """presence の val (固定): val.json の [path, text, label, kind]。kind は "name" / "expr"。"""
+
+    def __init__(self, index_dir: str, full_img_size: int = STEERVIT_IMG_SIZE):
+        self.full_transform = _full_img_transform(full_img_size)
+        self.items = json.load(open(os.path.join(index_dir, "val.json")))
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> tuple:
+        path, text, label, _ = self.items[idx]
+        img, _ = _load_rgb(path)
+        return self.full_transform(img), torch.tensor(float(label)), text
+
+
+def presence_collate(batch):
+    imgs, labels, texts = zip(*batch)
+    return torch.stack(imgs), torch.stack(labels), list(texts)
+
+
 COCO_TRAIN_ANN  = os.path.join(COCO_ROOT, "annotations/instances_train2017.json")
 COCO_VAL_ANN    = os.path.join(COCO_ROOT, "annotations/instances_val2017.json")
 COCO_TRAIN_IMGS = os.path.join(COCO_ROOT, "train2017")
