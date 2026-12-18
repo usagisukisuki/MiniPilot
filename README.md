@@ -4,47 +4,54 @@
 
 ---
 <p align="center">
-  <img src="assets/model_size_comparison.png" alt="Model size comparison" width="800">
+  <img src="assets/model_size_comparison.png" alt="Model size comparison" width="45.9%">
+  <img src="assets/heatmap_examples.png" alt="DINOv3 attention and heatmaps for a text, visual and audio prompt" width="52.1%">
 </p>
 
 
 ## Model
 
-| Name | Vision Encoder | Text Encoder | Grid | `d_vis` | Params (trainable) |
-|------|---------------|-------------|---------|---------|----------------------|
-| **MiniPilot** | DINOv3 ViT-S/16 (`dinov3_vits`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 384 | ~5.6M |
-| **NanoPilot** | ViT-Tiny/16 (`vit_tiny`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 192 | ~2M |
-| **PicoPilot** | EfficientFormerV2-S0 (`efficientformerv2_s0`) | MiniLM-L6 (`minilm-l6`) | 7×7 (49) | 176 | ~1.1M |
-| **FemtoPilot** | MobileViT-XXS (`mobilevit_xxs`) | MiniLM-L6 (`minilm-l6`) | 8×8 (64) | 320 | ~2M |
+| Name | Prompt | Vision Encoder | Prompt Encoder | Grid | `d_vis` | Params (trainable) |
+|------|--------|---------------|----------------|------|---------|--------------------|
+| **MiniPilot** | text | DINOv3 ViT-S/16 (`dinov3_vits`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 384 | ~5.6M |
+| **MiniPilot + visual prompt** | bbox in another image (112px crop) | DINOv3 ViT-S/16, frozen MiniPilot | the same frozen DINOv3 (patch tokens inside the bbox) | 14×14 (196) | 384 | ~5.6M |
+| **MiniPilot + audio prompt** | sound clip | DINOv3 ViT-S/16, frozen MiniPilot | EfficientAT mn10_as, frozen (time tokens) | 14×14 (196) | 384 | ~6.5M |
+
+MiniPilot also says whether the prompt is in the image at all: σ(log mean exp of the patch logits) is the probability that the object is present (see [Presence](#presence-is-the-object-in-the-image)). This needs no extra parameters.
+
+The visual / audio prompt models keep all of MiniPilot frozen. Their trainable parameters are a separate GCA set (blocks 6–11), a connector, null tokens and a seg head, initialized from MiniPilot's. They are trained with the same presence loss, so they also say whether the object of the reference box or the sound is in the image. Details are in [Visual prompt](#visual-prompt-toolstrain_vppy) and [Audio prompt](#audio-prompt-toolstrain_appy).
+
+In the figure at the top, the same prompt ("airplane", a reference box, an airplane sound) is put on two images with an airplane and two without (a train, a cat). The prompt columns show (z − median of the image)⁺ · σ(s) on one color scale: the shape of the heatmap, scaled by the probability that the object is present. With the presence loss, the logits of an image that contains the object are raised as a whole, background included, so the raw logits would color the background too. Made with `tools/vis_teaser.py`.
 
 ```bash
-# MiniPilot (GCA in blocks 6–11 with 8 heads, MLP connector, SteerViT teacher sharpened by the object mask;
-# needs the image, teacher and mask caches, see "Training MiniPilot" below)
+# MiniPilot (GCA in blocks 6–11 with 8 heads, MLP connector, SteerViT teacher sharpened by the object mask,
+# presence loss; needs the image, teacher and mask caches and the presence index, see "Training MiniPilot" below)
 python train.py --config configs/config.yaml --vision-encoder dinov3_vits --text-encoder minilm-l6 \
     --dataset steervit --teacher steervit --epochs 15 --batch-size 256 --grad-accum 2 \
     --img-cache /data2/kato/dataset/img_cache_224 \
     --teacher-cache /data2/kato/dataset/teacher_cache_steervit \
     --mask-cache /data2/kato/dataset/mask_cache_steervit --mask-eps 0.1 \
+    --presence-index ./result/presence_index --presence-weight 0.5 --presence-batch 64 \
     --steervit-ckpt ./pretrained_weights/steervit_dinov2_base.pth \
     --gca-mask --gca-pos pre --gca-blocks 6-11 --gca-heads 8 --connector mlp \
     --out ./result/ckpts_minipilot
 
-# NanoPilot
-python train.py --config configs/config.yaml --vision-encoder vit_tiny --text-encoder minilm-l6 --out ./result/ckpts_nanopilot
+# MiniPilot + visual prompt (on top of the MiniPilot checkpoint; needs the VP caches, see "Visual prompt" below)
+python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth \
+    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary \
+    --presence-weight 0.5 --out ./result/ckpts_vp_mix_crop112 --epochs 10
 
-# PicoPilot
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --text-encoder minilm-l6 --out ./result/ckpts_picopilot
-
-# FemtoPilot
-python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --text-encoder minilm-l6 --out ./result/ckpts_femtopilot
+# MiniPilot + audio prompt (on top of the MiniPilot checkpoint; needs the audio cache, see "Audio prompt" below)
+python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth \
+    --presence-weight 0.5 --out ./result/ckpts_ap_mn10_crop --crop-min 0.3
 ```
 
 ## Result
 
 Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpoint). Values are in %; bold marks the best value in each column. The intermediate models, pilots and analyses behind MiniPilot are in [docs/ablation.md](docs/ablation.md).
 
-- **MiniPilot**: DINOv3 ViT-S/16 + MiniLM-L6 (both frozen), GCA in blocks 6–11 with 8 heads, MLP connector, distilled from the SteerViT heatmap sharpened by the object mask (see [Training MiniPilot](#training-minipilot)). Trained on `--dataset steervit` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) for 15 epochs, best val loss at epoch 11.
-- **NanoPilot**: ViT-Tiny/16 + MiniLM-L6, trained with the bbox teacher on `--dataset all` (RefCOCO/+/g, VG, GQA) for 30 epochs.
+- **MiniPilot**: DINOv3 ViT-S/16 + MiniLM-L6 (both frozen), GCA in blocks 6–11 with 8 heads, MLP connector, distilled from the SteerViT heatmap sharpened by the object mask, plus the presence loss on image–text pairs whose object is absent (see [Training MiniPilot](#training-minipilot)). Trained on `--dataset steervit` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) for 15 epochs, best val loss at epoch 13. The model without the presence loss is in [docs/ablation.md](docs/ablation.md); the presence loss raises PA on 6 of 9 sets (+0.2–0.9pt; −0.2 / −0.6 / −0.2pt on RefCOCO testB, RefCOCO+ testB and RefCOCOg) and AHP on all of them except RefCOCO+ testB (unchanged). The visual / audio prompt models below are built on this MiniPilot checkpoint and also trained with the presence loss.
 - **SteerViT**: the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid), evaluated with the same script.
 
 - **PA** (Pointing Accuracy): fraction of samples where the center of the heatmap's argmax patch falls inside the GT bbox (↑)
@@ -55,44 +62,86 @@ Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpo
 
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val | Mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| SteerViT (original) | 87.9 | 89.6 | 85.3 | **80.4** | **86.3** | **74.3** | 84.2 | 71.1 | 53.0 | 79.1 |
-| **MiniPilot** | **90.5** | **92.1** | **89.0** | 80.3 | 86.1 | 74.2 | **85.2** | **72.9** | **58.7** | **81.0** |
-| NanoPilot | 79.0 | 79.4 | 77.6 | 64.5 | 69.4 | 58.5 | 71.4 | 64.9 | 51.7 | 68.5 |
+| SteerViT (original) | 87.9 | 89.6 | 85.3 | 80.4 | 86.3 | **74.3** | 84.2 | 71.1 | 53.0 | 79.1 |
+| **MiniPilot** | **91.3** | **92.7** | **88.8** | **80.9** | **87.0** | 73.7 | **85.0** | **73.1** | **59.0** | **81.3** |
 
 ### AHP (%)
 
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val | Mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 80.1 | 84.2 | 75.4 | **74.9** | **82.2** | **66.5** | **78.0** | **61.6** | 47.9 | 72.3 |
-| **MiniPilot** | **83.9** | **86.8** | **80.9** | 73.7 | 80.0 | **66.5** | 76.7 | 61.3 | **51.2** | **73.4** |
-| NanoPilot | 67.3 | 68.2 | 66.4 | 54.3 | 57.6 | 50.0 | 59.5 | 53.6 | 44.8 | 58.0 |
+| **MiniPilot** | **84.4** | **87.3** | **81.3** | 74.3 | 80.6 | **66.5** | 77.0 | 61.5 | **51.4** | **73.8** |
 
 ### PA_wrong (%)
 
 | Model | RefCOCO val | RefCOCO testA | RefCOCO testB | RefCOCO+ val | RefCOCO+ testA | RefCOCO+ testB | RefCOCOg val | VG val | GQA val |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT (original) | 26.0 | 28.7 | 29.2 | 28.1 | 28.8 | 30.5 | 32.6 | 23.5 | 18.2 |
-| **MiniPilot** | 21.1 | 24.2 | 23.4 | 24.4 | 25.0 | 24.8 | 30.7 | 23.4 | 17.8 |
-| NanoPilot | 22.5 | 24.9 | 22.8 | 24.6 | 27.4 | 26.1 | 30.3 | 23.3 | 17.3 |
+| **MiniPilot** | 20.4 | 23.7 | 23.2 | 23.7 | 24.2 | 26.2 | 31.9 | 23.4 | 17.7 |
 
-- Compared with SteerViT, **MiniPilot** is higher in PA on RefCOCO val / testA / testB (+2.6 / +2.5 / +3.7pt), RefCOCOg (+1.0pt), VG (+1.8pt) and GQA (+5.7pt), on par on RefCOCO+ (−0.1 / −0.2 / −0.1pt), and higher in the mean over the 9 sets (PA 81.0 vs 79.1, AHP 73.4 vs 72.3). AHP is higher on RefCOCO (+2.6–5.5pt) and GQA (+3.3pt), equal on RefCOCO+ testB and 1.2–2.2pt lower on RefCOCO+ val / testA and RefCOCOg. The remaining gap is in long RefCOCO+ expressions (PA −1.7pt, AHP −2.7pt by expression type), which describe the object by appearance only. PA_wrong is lower than SteerViT's on every set, i.e. MiniPilot relies more on the text.
-- GQA is in neither SteerViT's nor MiniPilot's training data. Its texts are only "attribute name", often shared by several objects in the image, and half of the objects are small ([`analysis/gqa`](analysis/gqa/README.md)).
-- What each part of the recipe contributes (GCA placement, 8 heads, MLP connector, mask-sharpened teacher) is in [docs/ablation.md](docs/ablation.md).
-- NanoPilot's RefCOCO+ / RefCOCOg / GQA numbers are taken from the text logs (`result/ckpts_minilm_l6/logs/test_output_minilm_l6_*.txt`).
 
 ### Model size and compute (vs. SteerViT)
 
-| Model | Vision / Text | Total params | Trainable | FLOPs (B=1) | RefCOCO val PA |
+| Model | Vision / Prompt encoder | Total params | Trainable | FLOPs (B=1) | RefCOCO val PA |
 |---|---|---:|---:|---:|---:|
 | SteerViT (original) | DINOv2 ViT-B/14 / RoBERTa-large | 464.4M | 23.1M | 135.76G (336px) | 87.9 |
-| **MiniPilot** | DINOv3 ViT-S/16 / MiniLM-L6 | 49.9M (10.7%) | 5.62M | 10.74G (7.9%) | 90.5 |
-| NanoPilot | ViT-Tiny/16 / MiniLM-L6 | 30.5M (6.6%) | 2.30M | 3.38G (2.5%) | 79.0 |
+| **MiniPilot** | DINOv3 ViT-S/16 / MiniLM-L6 | 49.9M (10.7%) | 5.62M | 10.74G (7.9%) | 91.3 |
+| **MiniPilot + visual prompt** | DINOv3 ViT-S/16 / the same DINOv3 (112px crop) | 27.2M (5.9%) | 5.63M | 12.99G (9.6%) | — |
+| **MiniPilot + audio prompt** | DINOv3 ViT-S/16 / EfficientAT mn10_as (10 s clip) | 31.1M (6.7%) | 6.51M | 11.59G (8.5%) | — |
 
-- (%) is relative to SteerViT. Trainable = connector + GatedCrossAttn + lin_seg_head.
-- Values are taken from the parameter / FLOPs tables printed by `test.py`.
-- 76% of SteerViT's parameters are in the text encoder (RoBERTa-large, 355M). For MiniPilot / NanoPilot the text side (MiniLM-L6, 22.7M) still accounts for 40–70% of the total.
-- SteerViT was evaluated with `test.py` (without `--no-steervit`); logs are in `result/steervit_original/logs/test_output_steervit_*.txt`.
-- **MiniPilot** reaches a higher mean PA (81.0 vs 79.1) and AHP (73.4 vs 72.3) than SteerViT with 10.7% of the parameters and 7.9% of the FLOPs.
+
+### Presence (is the object in the image?)
+
+The presence score is s = log mean exp(z) over the patch logits z, and σ(s) is the probability that the object is in the image (present if s > 0). It is evaluated on images not used for training (`tools/eval_presence.py`):
+
+- **presence val**: 2,000 COCO val2017 images, each with one category name that is in the image, one that is not, and one RefCOCO expression for a category that is not (6,000 pairs)
+- **RefCOCO val**: the 3,811 val expressions (present)
+
+| Model | AUROC present vs absent name | AUROC present name vs absent expression | AUROC RefCOCO expression vs absent expression | Accuracy (s > 0) | Present name | Absent name | Absent expression | RefCOCO expression | Accuracy (best threshold) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SteerViT (original) | 89.9 | 83.3 | 95.8 | 74.4 | 33.2 | **98.4** | 91.8 | 85.9 | 80.7 |
+| MiniPilot without the presence loss | 89.2 | 82.3 | 97.9 | 71.3 | 92.8 | 65.3 | 55.9 | **99.6** | 79.1 |
+| **MiniPilot** | **98.8** | **99.6** | **99.9** | **95.4** | **95.0** | 93.6 | **97.6** | 99.0 | **95.6** |
+
+Accuracy columns are the fraction of pairs the threshold s > 0 classifies correctly; "best threshold" picks the threshold with the highest accuracy on presence val (SteerViT −2.14, MiniPilot without the presence loss 1.43, MiniPilot 0.76).
+
+- Without the presence loss, MiniPilot (and SteerViT) still points at something for most prompts that are not in the image: the softmax heatmap loss does not depend on the overall height of the logits, so nothing trains it. Even with the best threshold, both models classify only ~80% of the pairs correctly.
+- With the presence loss, an absent expression such as "blocked cell phone left" or "clearest meter" gets σ(s) ≈ 0, while 99.0% of the RefCOCO expressions stay above 0.5 (−0.6pt).
+
+<p align="center">
+  <img src="assets/presence_examples.png" alt="Heatmaps for a present name, an absent name and an absent expression: SteerViT, MiniPilot without the presence loss and MiniPilot" width="100%">
+</p>
+
+Columns: SteerViT, MiniPilot without the presence loss and MiniPilot, each with a category name that is in the image, one that is not, and an expression for a category that is not. The opacity of each heatmap is σ(s) and the title shows p = σ(s), green when correct (p > 0.5 for a present prompt, ≤ 0.5 otherwise). SteerViT's σ(s) is low even for objects in the image (its best threshold is s > −2.14), so its heatmaps are faint. Made with `tools/vis_presence.py`.
+
+
+### Visual prompt
+
+| Model | Train data | COCO PA | COCO AHP | LVIS PA | LVIS AHP | Mapillary PA | Mapillary AHP |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | — | **86.6** | 76.7 | **81.9** | 69.2 | 53.9 | 53.7 |
+| **region, 112px crop** | COCO + LVIS + Mapillary, 10 ep | 83.3 | **79.9** | 75.2 | **71.9** | **67.1** | **68.5** |
+
+Presence on the same val targets, each paired with one fixed reference (or category name) of a category that is not in the target image (the negatives of `tools/build_vp_neg.py`):
+
+| Model | COCO AUROC | COCO accuracy | LVIS AUROC | LVIS accuracy | Mapillary AUROC | Mapillary accuracy |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | **98.8** | **94.5** | **96.3** | **87.3** | 84.3 | 70.9 |
+| **region, 112px crop** | 97.0 | 90.0 | 94.0 | 85.0 | **92.1** | **81.4** |
+
+Accuracy is the fraction of present / absent pairs classified correctly with s > 0. Without the presence loss, the visual prompt model reached PA 83.2 / 75.1 / 67.0 and AHP 79.7 / 71.8 / 68.3 on COCO / LVIS / Mapillary, so the presence loss leaves the heatmaps unchanged (+0.1 to +0.2pt).
+
+
+
+### Audio prompt (FSD50K clip)
+
+| Prompt | PA | AHP | PA (category mean) | AHP (category mean) | Presence AUROC | Presence accuracy |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | **91.1** | **83.8** | **80.6** | 69.8 | **99.4** | **95.9** |
+| **audio, mn10 tokens + random token spans** (`--crop-min 0.3`) | 84.2 | 81.0 | 74.4 | **70.4** | 93.2 | 84.4 |
+
+Eval clips (FSD50K eval), presence negatives as in the visual prompt (a clip of a category that is not in the image). `best_model.pth` is chosen by val L_heat + 0.5 · BCE, which was lowest after epoch 1; later epochs reach AHP 84–85 and presence AUROC ~95 on the val clips while the val loss rises. Without the presence loss (best at epoch 2), the audio prompt model reached PA 84.1, AHP 83.5, category-mean PA 73.5 and AHP 73.1.
+
 
 ---
 
@@ -140,7 +189,7 @@ Changing the vision encoder automatically changes the `connector` size (`d_text 
 The setting is saved in the checkpoint and restored automatically when `test.py` loads it.
 
 ```bash
-python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./result/ckpts_picopilot
+python train.py --config configs/config.yaml --vision-encoder efficientformerv2_s0 --out ./result/ckpts_efficientformer
 python train.py --config configs/config.yaml --vision-encoder fastvit_t8 --out ./result/ckpts_fastvit
 python train.py --config configs/config.yaml --vision-encoder mobilevit_xxs --out ./result/ckpts_mobilevit
 ```
@@ -168,7 +217,7 @@ The `--teacher` option selects the soft target the student is trained to match (
 | `--teacher` | Teacher distribution | Needs SteerViT | Used for |
 |---|---|---|---|
 | `steervit` (default) | SteerViT heatmap (optionally sharpened by the object mask, `--mask-cache`) | yes (or a teacher cache) | MiniPilot (with `--mask-cache`) |
-| `bbox` | patch-overlap area of the GT bbox | no | NanoPilot |
+| `bbox` | patch-overlap area of the GT bbox | no | `train.sh` baseline |
 | `both` | 0.5 × SteerViT + 0.5 × bbox | yes (or a teacher cache) | — |
 
 ### `steervit`
@@ -314,7 +363,7 @@ python train.py --config configs/config.yaml --epochs 30 --batch-size 128 --text
 ### `train.sh` (recommended)
 
 ```bash
-# bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset=all]
+# bash train.sh minipilot [dataset=all]
 CUDA_VISIBLE_DEVICES=0 IMG_CACHE=/data2/kato/dataset/img_cache_224 bash train.sh minipilot steervit
 ```
 
@@ -374,20 +423,116 @@ CUDA_VISIBLE_DEVICES=0 python tools/precompute_teacher.py --dataset steervit \
 python tools/precompute_mask.py --dataset steervit --out /data2/kato/dataset/mask_cache_steervit \
     --teacher-cache /data2/kato/dataset/teacher_cache_steervit
 
-# 4. Train (15 epochs, ~1h40m per epoch on one GPU) and evaluate the best checkpoint
+# 4. Presence index (once; CPU): present / absent category names for each train image, absent expressions, val pairs
+python tools/build_presence_index.py --out ./result/presence_index
+
+# 5. Train (15 epochs, ~2h per epoch on one GPU) and evaluate the best checkpoint
 CUDA_VISIBLE_DEVICES=0 python train.py --config configs/config.yaml \
     --vision-encoder dinov3_vits --text-encoder minilm-l6 --teacher steervit --dataset steervit \
     --epochs 15 --batch-size 256 --grad-accum 2 --num-workers 4 \
     --img-cache /data2/kato/dataset/img_cache_224 \
     --teacher-cache /data2/kato/dataset/teacher_cache_steervit \
     --mask-cache /data2/kato/dataset/mask_cache_steervit --mask-eps 0.1 \
+    --presence-index ./result/presence_index --presence-weight 0.5 --presence-batch 64 \
     --steervit-ckpt ./pretrained_weights/steervit_dinov2_base.pth \
     --gca-mask --gca-pos pre --gca-blocks 6-11 --gca-heads 8 --connector mlp \
     --out ./result/ckpts_minipilot
 bash test.sh ./result/ckpts_minipilot/best_model.pth
+python tools/eval_presence.py --ckpts steervit ./result/ckpts_minipilot/best_model.pth --names steervit minipilot \
+    --steervit-ckpt ./pretrained_weights/steervit_dinov2_base.pth
 ```
 
+**Presence loss** (`--presence-index`): the softmax heatmap loss does not depend on the overall height of the patch logits z, so the model is free to use it for "is the object here at all". With s = log mean exp(z), the loss is L_heat + w · BCE(σ(s), y), where the normal training rows have y = 1 and each micro-batch adds `--presence-batch` pairs from the presence index (223k train images, 1,217 names): 2/3 absent (y = 0; half category names, half RefCOCO/+/g train expressions of a category that is not in the image) and 1/3 present names (y = 1). Absent names come from the COCO / LVIS annotations (LVIS `neg_category_ids` are verified absent), from VG with a co-occurrence filter (0.047% error, `tools/vg_neg_check.py`) and from the Mapillary panoptic masks. RefCOCO/+/g val/test and COCO val2017 images are excluded. The best checkpoint is selected by val L_heat + w · BCE on the fixed presence val pairs.
+
 With the caches, the SteerViT checkpoint is used only for the val loss (computed against the unsharpened SteerViT heatmap) and the visualizations. Val loss is not comparable across teachers; compare runs with `test.sh`. Options that were tried and did not help (`--vg-per-epoch`, `--augment`, `--warmup-epochs`) are listed in [docs/ablation.md](docs/ablation.md#training-options-that-did-not-help).
+
+---
+
+## Visual prompt (`tools/train_vp.py`)
+
+`VisualPromptPilot` (in `model.py`) prompts MiniPilot with **a bbox in another image** instead of text: given a reference image with a box around an object, it outputs a heatmap over the target image for every object of the same category. MiniPilot stays frozen. A separate set of GCA layers (`vp_gca`, blocks 6–11) and a seg head are trained on top of it, about 5.6M parameters. The reference goes through the same frozen DINOv3, and the patch tokens inside the box become the GCA keys and values (`--encoder region`). With `--ref-mode crop`, the reference is the box cut out of the original image (+10% context on each side) at 112px, so small objects keep their detail.
+
+- **Teacher**: mask coverage (14×14) of all instances of that category in the target, normalized to a distribution (soft CE).
+- **Reference**: in training, a random box of the same category from a different image, redrawn every epoch. In val, one fixed box per target (seed 0).
+- **Metrics**: PA (the peak patch falls inside a GT box of the category) and AHP (heatmap mass on patches that overlap those boxes).
+- **Presence** (`--presence-weight 0.5`): as in MiniPilot, L_heat + w · BCE(σ(s), y) with s = log mean exp of the patch logits. Half of each batch (`--neg-ratio 0.5`) also gets a reference of a category that is not in the target image (y = 0). Absent categories come from `tools/build_vp_neg.py`: COCO categories without any annotation in the image, LVIS `neg_category_ids`, and Mapillary thing classes without a segment.
+
+### Data (`tools/precompute_vp.py --source`)
+
+| Source | Categories | Train targets | Val targets | Teacher | Notes |
+|---|---|---|---|---|---|
+| `coco` (COCO 2017) | 80 | 273,077 | 12,478 | polygon / RLE masks | train excludes the RefCOCO / + / g val and test images |
+| `lvis` (LVIS v1) | 1,203 | 230,426 | 11,214 | polygon masks | val uses only val2017 images; not-exhaustive categories are never targets |
+| `mapillary` (Vistas v2.0, thing classes) | 70 | 71,325 | 7,868 | filled bboxes (no masks on disk) | size threshold applied after scaling the long side to 640px |
+
+A target is an (image, category) pair with at least one non-crowd instance of ≥32² px whose category also has a reference in another image.
+
+```bash
+# 1. Reference / target index and teacher coverage (CPU), then the reference crops
+python tools/precompute_vp.py --source coco      --out /data2/kato/dataset/vp_cache_coco
+python tools/precompute_vp.py --source lvis      --out /data2/kato/dataset/vp_cache_lvis
+python tools/precompute_vp.py --source mapillary --out /data2/kato/dataset/vp_cache_mapillary
+python tools/build_vp_crops.py --vp-cache /data2/kato/dataset/vp_cache_coco   # likewise for lvis / mapillary
+python tools/build_vp_neg.py --source coco --out /data2/kato/dataset/vp_cache_coco   # absent categories, likewise
+# 2. Add the target images that are not in the image cache yet (the Mapillary images)
+python tools/build_img_cache.py --out /data2/kato/dataset/img_cache_224 \
+    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary
+# 3. Train on all three (10 epochs, ~50 min per epoch on one GPU once the crops are in the page cache)
+python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth \
+    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary \
+    --img-cache /data2/kato/dataset/img_cache_224 --presence-weight 0.5 \
+    --out ./result/ckpts_vp_mix_crop112 --epochs 10 --batch-size 256 --lr 3e-4
+# Text-prompt baseline on the same val targets (prompt = category name): add --text-baseline
+# Evaluate only: add --eval-only --resume <ckpt>. Resume a stopped run: add --resume <out>/last.pth
+```
+
+With several caches, `--vp-cache` takes a comma-separated list. Their train sets are concatenated, each val set is evaluated separately, and `best_model.pth` is chosen by the mean of the val losses. On `--resume`, `history.json` keeps the earlier epochs and the optimizer state is restored, if the checkpoint has one.
+
+The results are in [Result → Visual prompt](#visual-prompt). `tools/vis_vp.py` draws sample heatmaps (see `analysis/vp_crop112/`).
+
+---
+
+## Audio prompt (`tools/train_ap.py`)
+
+`AudioPromptPilot` (in `model.py`) prompts MiniPilot with **a sound clip**: given a clip from FSD50K (a dog barking, a toilet flushing, …), it outputs a heatmap over an image for every object of that category. The pairs are formed by category only, so the task is to recognize what makes the sound and point at it. It has the same shape as the visual-prompt region encoder. Each clip goes through the frozen EfficientAT mn10_as (AudioSet-trained). Its last feature map, averaged over frequency, gives a token sequence of about 3 tokens per second (960-d, first 10 s, at most 32 tokens). A LayerNorm + 2-layer MLP connector turns these into the keys and values of a separate GCA set (blocks 6–11), initialized from the text GCA. MiniPilot stays frozen.
+
+- **Clips** (`tools/audio_class_map.json`): FSD50K labels map to COCO / LVIS categories, for example Bark → dog, Speech → person, Toilet_flush → toilet, Strum → guitar. COCO is used when it has the category, because LVIS annotates the same train2017 / val2017 images. A clip is used when its leaf labels all map to the same category. Leaf labels are those that are not an ancestor of another label of the clip in the AudioSet ontology. Generic labels such as Music, Engine and Vehicle are ignored. Clips with any other sound are dropped.
+- **Targets and teacher**: the targets of that category in the existing VP caches (`vp_cache_coco`, `vp_cache_lvis`). The teacher is the same mask-coverage distribution as in the visual prompt.
+- **Categories**: a category is kept when it has at least 20 / 3 / 5 clips in train / val / eval and at least 50 / 5 train / val targets. This leaves 28 categories (19 COCO, 9 LVIS). Most instruments and tools drop out because LVIS has almost no images of them (drum 24, cymbal 7, violin 6 train targets).
+
+| Split | Clips | Targets | Use |
+|---|---:|---:|---|
+| train | 13,615 (dev, train) | 120,748 (train2017) | training |
+| val | 1,559 (dev, val) | 5,409 (val2017) | `best_model.pth` selection |
+| eval | 3,576 (FSD50K eval) | the same 5,409 | final numbers (`--eval-only`) |
+
+- **Sampling**: person has 46% of the targets and 44% of the clips. Each training sample therefore draws a category with probability ∝ √(target count), then a target and a training clip of that category. One epoch is 120,000 samples. Val and eval pair each target with one fixed clip (seed 0).
+- **Metrics**: PA / AHP as in the visual prompt, averaged over targets and over categories.
+- **Presence** (`--presence-weight 0.5`): as in the visual prompt, with a clip of a category that is not in the image as the negative. The absent categories are the same `neg.npz` lists, limited to the 28 categories with clips.
+
+```bash
+# 0. FSD50K (dev / eval audio, ground truth, metadata) in /data2/kato/dataset/fsd50k, the AudioSet ontology in
+#    /data2/kato/dataset/audioset_ontology/ontology.json, EfficientAT cloned to /data2/kato/EfficientAT and
+#    pretrained_weights/mn10_as_mAP_471.pt from its v0.0.1 release
+# 1. Clip / target index (CPU, a few seconds), then the mn10 tokens (~5 min on one GPU, 1.2GB)
+python tools/precompute_audio.py --stage index --out /data2/kato/dataset/ap_cache_fsd50k
+python tools/precompute_audio.py --stage tok   --out /data2/kato/dataset/ap_cache_fsd50k
+# 2. Train (10 epochs, ~3 min per epoch on one GPU), then evaluate the best checkpoint on the eval clips
+python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth --presence-weight 0.5 \
+    --out ./result/ckpts_ap_mn10_crop --crop-min 0.3
+python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth --presence-weight 0.5 \
+    --out ./result/ckpts_ap_mn10_crop --eval-only --resume ./result/ckpts_ap_mn10_crop/best_model.pth
+# Text-prompt baseline on the same targets (prompt = category name)
+python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth --presence-weight 0.5 \
+    --out ./result/ckpts_ap_mn10_crop --text-baseline
+# Sample heatmaps (one target per category)
+python tools/vis_ap.py --ckpt ./result/ckpts_ap_mn10_crop/best_model.pth --out ./analysis/ap
+```
+
+The mel front end in `precompute_audio.py` reproduces EfficientAT's `AugmentMelSTFT` in eval mode without torchaudio, because the installed torchaudio does not load against torch 2.10. It is computed in fp32: in fp16 the power spectrum of loud clips overflows. On 500 FSD50K eval clips, mn10's top-1 / top-5 over the 200 FSD50K classes is 43.8 / 61.4% with this front end. Variants without pre-emphasis or normalization score lower.
+
+The results are in [Result → Audio prompt](#audio-prompt-fsd50k-clip). `analysis/ap/` shows a spectrogram, the audio-prompt heatmap and the text-prompt heatmap for one target per category.
 
 ---
 
@@ -540,6 +685,10 @@ When `--teacher-cache` is given:
 | `--sa-weight` | `1.0` | weight of the SA loss |
 | `--ca-weight` | `1.0` | weight of the CA loss |
 | `--teacher-cache` | — | precomputed teacher cache (`tools/precompute_teacher.py`) |
+| `--presence-index` | — | presence index (`tools/build_presence_index.py`); adds the presence loss |
+| `--presence-weight` | `0.5` | weight w of the presence BCE |
+| `--presence-batch` | `64` | presence pairs per micro-batch |
+| `--presence-neg-frac` / `--presence-expr-frac` | `2/3` / `0.5` | fraction of absent pairs / fraction of absent pairs that are expressions |
 | `--img-cache` | — | resized image cache (`tools/build_img_cache.py`) |
 | `--coco-root` / `--vg-root` / `--gqa-root` / `--dam-root` / `--mapillary-root` | (config) | dataset root paths |
 | `--steervit-ckpt` | (config) | SteerViT checkpoint path |
@@ -659,21 +808,21 @@ The text encoder is restored automatically from the checkpoint.
 bash test.sh ./result/ckpts_minipilot_steervit_distill/best_model.pth
 
 # Evaluate using the paths in config.yaml
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth
 
 # Specify a split
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --split val
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --split val
 
 # Switch datasets
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset refcoco+
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset vg
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --dataset gqa
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --dataset refcoco+
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --dataset vg
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --dataset gqa
 
 # Limit the number of samples for a quick check
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --max-samples 500
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --max-samples 500
 
 # Skip the comparison with SteerViT (TinySteerViT only)
-python test.py --config configs/config.yaml --ckpt ./result/ckpts_picopilot_all/best_model.pth --no-steervit
+python test.py --config configs/config.yaml --ckpt ./result/ckpts_minipilot/best_model.pth --no-steervit
 ```
 
 ---
@@ -698,12 +847,24 @@ MiniPilot/
     build_img_cache.py    # resized image cache (--img-cache)
     precompute_teacher.py # SteerViT teacher cache (--teacher-cache)
     precompute_mask.py    # object-mask coverage cache (--mask-cache)
+    precompute_vp.py      # visual-prompt reference / target caches (COCO / LVIS / Mapillary)
+    build_vp_crops.py     # visual-prompt reference crops (--ref-mode crop / crop_sq)
+    train_vp.py           # visual-prompt MiniPilot training / evaluation
+    vis_vp.py             # visual-prompt sample heatmaps
+    audio_class_map.json  # FSD50K label → COCO / LVIS category for the audio prompt
+    precompute_audio.py   # audio-prompt clip / target index and mn10 token cache (FSD50K)
+    train_ap.py           # audio-prompt MiniPilot training / evaluation
+    vis_ap.py             # audio-prompt sample heatmaps (spectrogram / audio / text)
+    build_presence_index.py # presence index: present / absent names per train image, absent expressions, val pairs
+    vg_neg_check.py       # error rate of the VG absent names (checked against VG images that are also in COCO)
+    eval_presence.py      # presence AUROC / accuracy (presence val + RefCOCO val), also for SteerViT
+    vis_presence.py       # heatmaps for present / absent prompts (assets/presence_examples.png)
     eval_by_type.py       # PA / AHP by expression type (spatial, color, short, long, …) vs SteerViT
     plot_model_size.py    # assets/model_size_comparison.png (size / FLOPs / mean PA vs SteerViT)
   docs/
     ablation.md           # intermediate models, pilots, options that did not help, analysis index
   analysis/               # per-analysis results (GCA layers / heads, expression types, GQA, temperature)
   requirements.txt        # requirements
-  train.sh                # training (bash train.sh <minipilot|nanopilot|picopilot|femtopilot> [dataset])
+  train.sh                # training (bash train.sh minipilot [dataset])
   test.sh                 # evaluation on all datasets (bash test.sh <ckpt_path>)
 ```
