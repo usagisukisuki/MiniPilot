@@ -23,14 +23,13 @@
 | Name | Prompt | Vision Encoder | Prompt Encoder | Grid | `d_vis` | Params (trainable) |
 |------|--------|---------------|----------------|------|---------|--------------------|
 | **MiniPilot** | text | DINOv3 ViT-S/16 (`dinov3_vits`) | MiniLM-L6 (`minilm-l6`) | 14×14 (196) | 384 | ~5.6M |
-| **MiniPilot + visual prompt** | bbox in another image (112px crop) | DINOv3 ViT-S/16, frozen MiniPilot | the same frozen DINOv3 (patch tokens inside the bbox) | 14×14 (196) | 384 | ~5.6M |
-| **MiniPilot + audio prompt** | sound clip | DINOv3 ViT-S/16, frozen MiniPilot | EfficientAT mn10_as, frozen (time tokens) | 14×14 (196) | 384 | ~6.5M |
+| **MiniPilot + omni prompt** (experimental) | bbox in another image (224px crop) or sound clip | DINOv3 ViT-S/16, frozen MiniPilot | MiniLM-L6 itself (shared frozen attention, one FFN copy per modality) | 14×14 (196) | 384 | ~17.4M |
 
 MiniPilot also says whether the prompt is in the image at all: σ(log mean exp of the patch logits) is the probability that the object is present (see [Presence](#presence-is-the-object-in-the-image)). This needs no extra parameters.
 
-The visual / audio prompt models keep all of MiniPilot frozen. Their trainable parameters are a separate GCA set (blocks 6–11), a connector, null tokens and a seg head, initialized from MiniPilot's. They are trained with the same presence loss, so they also say whether the object of the reference box or the sound is in the image. Details are in [Visual prompt](#visual-prompt-toolstrain_vppy) and [Audio prompt](#audio-prompt-toolstrain_appy).
+The omni prompt model (experimental) feeds an image crop or a sound into MiniLM-L6 itself and reuses MiniPilot's frozen text connector, GCA and seg head, so all three prompt types go through one GCA. It trains a copy of the MiniLM FFNs and an input stem per modality, with the same presence loss, so it also says whether the object of the reference box or the sound is in the image. Details are in [Omni prompt](#omni-prompt-toolstrain_omnipy-experimental).
 
-In the figure at the top, the same prompt ("airplane", a reference box, an airplane sound) is put on two images with an airplane and two without (a train, a cat). The prompt columns show (z − median of the image)⁺ · σ(s) on one color scale: the shape of the heatmap, scaled by the probability that the object is present. With the presence loss, the logits of an image that contains the object are raised as a whole, background included, so the raw logits would color the background too. Made with `tools/vis_teaser.py`.
+In the figure at the top, the same prompt ("airplane", a reference box, an airplane sound) is put on two images with an airplane and two without (a train, a cat). The prompt columns show (z − median of the image)⁺ · σ(s) on one color scale: the shape of the heatmap, scaled by the probability that the object is present. With the presence loss, the logits of an image that contains the object are raised as a whole, background included, so the raw logits would color the background too. The visual and audio columns come from the omni prompt model. Made with `tools/vis_teaser.py`.
 
 ```bash
 # MiniPilot (GCA in blocks 6–11 with 8 heads, MLP connector, SteerViT teacher sharpened by the object mask,
@@ -45,15 +44,17 @@ python train.py --config configs/config.yaml --vision-encoder dinov3_vits --text
     --gca-mask --gca-pos pre --gca-blocks 6-11 --gca-heads 8 --connector mlp \
     --out ./result/ckpts_minipilot
 
-# MiniPilot + visual prompt (on top of the MiniPilot checkpoint; needs the VP caches, see "Visual prompt" below)
-python tools/train_vp.py --encoder region --ref-mode crop --ref-size 112 \
+# MiniPilot + omni prompt (on top of the MiniPilot checkpoint; needs the VP, audio and log-mel caches, see "Omni prompt" below)
+# image prompt
+python tools/train_omni.py --image-only --img-stem conv --ref-size 224 \
     --base-ckpt ./result/ckpts_minipilot/best_model.pth \
-    --vp-cache /data2/kato/dataset/vp_cache_coco,/data2/kato/dataset/vp_cache_lvis,/data2/kato/dataset/vp_cache_mapillary \
-    --presence-weight 0.5 --out ./result/ckpts_vp_mix_crop112 --epochs 10
-
-# MiniPilot + audio prompt (on top of the MiniPilot checkpoint; needs the audio cache, see "Audio prompt" below)
-python tools/train_ap.py --base-ckpt ./result/ckpts_minipilot/best_model.pth \
-    --presence-weight 0.5 --out ./result/ckpts_ap_mn10_crop --crop-min 0.3
+    --out ./result/ckpts_omni_img --epochs 20 --epoch-steps 2000 --batch-size 128 --lr 3e-4 \
+    --presence-weight 0.5 --align-weight 1.0 --distill-weight 1.0
+# audio prompt
+python tools/train_omni.py --audio-only --img-stem conv --ref-size 224 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth --ap-cache /data2/kato/dataset/ap_cache_fsd50k_gen \
+    --out ./result/ckpts_omni_aud --epochs 10 --epoch-steps 2000 --batch-size 128 --lr 3e-4 \
+    --presence-weight 0.5 --align-weight 1.0 --distill-weight 1.0
 ```
 
 ## Result
@@ -150,6 +151,30 @@ Accuracy is the fraction of present / absent pairs classified correctly with s >
 | **audio, mn10 tokens + random token spans** (`--crop-min 0.3`) | 84.2 | 81.0 | 74.4 | **70.4** | 93.2 | 84.4 |
 
 Eval clips (FSD50K eval), presence negatives as in the visual prompt (a clip of a category that is not in the image). `best_model.pth` is chosen by val L_heat + 0.5 · BCE, which was lowest after epoch 1; later epochs reach AHP 84–85 and presence AUROC ~95 on the val clips while the val loss rises. Without the presence loss (best at epoch 2), the audio prompt model reached PA 84.1, AHP 83.5, category-mean PA 73.5 and AHP 73.1.
+
+### Omni prompt (experimental)
+
+The image prompt is evaluated on the visual-prompt val targets and the audio prompt on the FSD50K eval clips, with the same targets and presence negatives as above. Both checkpoints are loaded into one model (`--eval-only --resume-image … --resume-audio …`); the GCA and seg head are MiniPilot's text ones for all rows marked "omni".
+
+| Prompt | COCO PA | COCO AHP | LVIS PA | LVIS AHP | Mapillary PA | Mapillary AHP |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | **86.6** | 76.7 | **81.9** | 69.2 | 53.9 | 53.7 |
+| visual prompt (region, 112px crop) | 83.3 | **79.9** | 75.2 | **71.9** | **67.1** | **68.5** |
+| omni, image crop in MiniLM (224px, conv stem) | 78.0 | 73.8 | 66.9 | 63.0 | 63.8 | 64.5 |
+
+| Prompt | COCO AUROC | COCO accuracy | LVIS AUROC | LVIS accuracy | Mapillary AUROC | Mapillary accuracy |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | **98.8** | **94.5** | **96.3** | **87.3** | 84.3 | 70.9 |
+| visual prompt (region, 112px crop) | 97.0 | 90.0 | 94.0 | 85.0 | **92.1** | **81.4** |
+| omni, image crop in MiniLM (224px, conv stem) | 94.0 | 85.0 | 88.8 | 78.5 | 88.6 | 76.8 |
+
+| Prompt | PA | AHP | PA (category mean) | AHP (category mean) | Presence AUROC | Presence accuracy |
+|---|---:|---:|---:|---:|---:|---:|
+| MiniPilot, text prompt (category name) | **91.1** | **83.8** | **80.6** | 69.8 | **99.4** | **95.9** |
+| audio prompt (mn10 tokens) | 84.2 | 81.0 | 74.4 | **70.4** | 93.2 | 84.4 |
+| omni, log-mel in MiniLM | 80.4 | 78.1 | 68.1 | 65.6 | 87.2 | 79.0 |
+
+The image checkpoint is from epoch 20 of 20 (the val loss was still falling). The audio checkpoint is from epoch 2 of 10: the val loss rises after that even with the generated clips. It was trained with the 16×16 patch stem at 112px, which the audio path does not use; the evaluation skips the image-stem weights of the audio checkpoint when their shapes differ. A second audio run with the conv stem settings (which only changes the random initialization of the audio path) also stopped at epoch 2 and reached PA 78.1, AHP 77.0, category-mean PA 65.9 and AHP 64.6, presence AUROC 85.9, so the audio numbers vary by about 2pt between runs.
 
 
 ---
@@ -545,6 +570,52 @@ The results are in [Result → Audio prompt](#audio-prompt-fsd50k-clip). `analys
 
 ---
 
+## Omni prompt (`tools/train_omni.py`, experimental)
+
+`OmniPromptPilot` (in `model.py`) prompts MiniPilot with **a bbox crop or a sound clip fed into MiniLM-L6 itself**, instead of a separate prompt encoder. It follows OmniDeBERTa (arXiv 2612.11176), which turns a text encoder into a multimodal one. The image crop goes in as raw pixels and the sound as a log-mel spectrogram. The MiniLM output then goes through MiniPilot's frozen **text** connector, GCA and seg head, so all three prompt types share one GCA and one head. MiniPilot stays frozen.
+
+- **Image input**: the reference crop at 224px → a convolutional stem (five 3×3 stride-2 convs, 48→96→192→384→384 ch with BN + ReLU, and a 1×1 conv; Xiao et al. 2021) → 7×7 = 49 tokens → LayerNorm, + row / column embeddings + a learned vector on the tokens inside the box. The sequence is `[CLS] [IMG] p1 … p49 [/IMG] [SEP]`.
+- **Audio input**: 16 kHz, 128-bin log-mel (hop 10 ms, first 10 s, `tools/precompute_mel.py`) → two 3×3 stride-2 convs → Linear → LayerNorm, one token per 40 ms. The sequence is `[CLS] [AUD] f1 … [/AUD] [SEP]`.
+- **MiniLM**: self-attention is shared with the text path and frozen. The FFN of each of the 6 layers is copied once per modality and trained (fixed routing, OmniDeBERTa §3.4). A text prompt still runs through the original MiniLM.
+- **Losses** (per modality): L = L_heat + 0.5 · L_pres + 1.0 · L_align + 1.0 · L_dist.
+  - L_heat / L_pres: the same teacher (mask coverage of all instances of the category) and presence loss as the visual / audio prompt models.
+  - L_align = 1 − cos(e, t): e is the mean-pooled MiniLM output of the prompt, t the MiniLM sentence embedding of the category name.
+  - L_dist: 1 − cos per token against frozen teacher features, used only during training. For the image, the predicted features are matched to the frozen DINOv3 patch features of the crop (14×14 average-pooled to 7×7). For audio, eight 40 ms tokens are averaged and matched to the mn10 token of the same 320 ms.
+- **Training**: image and audio are trained in separate runs (`--image-only`, `--audio-only`) on the same architecture. Each run picks its own best checkpoint by its val loss (`best_image.pth`, `best_audio.pth`), and `--eval-only --resume-image … --resume-audio …` evaluates both in one model.
+- **Extra audio data** (`tools/gen_audio.py`): many categories have fewer than 150 training clips, and the audio side overfits after 1–2 epochs. 200 clips per category are generated with AudioLDM2 (`cvssp/audioldm2`) from 4–10 text descriptions per category. A generated clip is kept when frozen mn10 scores its category at least as high as the 20th percentile of the real training clips of that category. That leaves 3,217 of 5,600 clips, added to train only. Val and eval stay real FSD50K clips. **The AudioLDM2 weights are under a non-commercial license (CC BY-NC-SA 4.0). Check it before you release the generated clips or a model trained on them.**
+
+```bash
+# 0. The VP caches and crops (see "Visual prompt") and the audio cache (see "Audio prompt")
+# 1. Log-mel for the audio cache (one GPU, 4.8GB)
+python tools/precompute_mel.py --ap-cache /data2/kato/dataset/ap_cache_fsd50k
+# 2. Generated training clips: generate (~40 min on one GPU), keep those mn10 recognizes, build a cache with them
+python tools/gen_audio.py --stage gen
+python tools/gen_audio.py --stage filter
+python tools/gen_audio.py --stage cache --out /data2/kato/dataset/ap_cache_fsd50k_gen
+# 3. Image prompt (20 epochs, ~13 min per epoch on one RTX 4090)
+python tools/train_omni.py --image-only --img-stem conv --ref-size 224 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth \
+    --out ./result/ckpts_omni_img --epochs 20 --epoch-steps 2000 --batch-size 128 --lr 3e-4 \
+    --presence-weight 0.5 --align-weight 1.0 --distill-weight 1.0
+# 4. Audio prompt (10 epochs, ~9 min per epoch)
+python tools/train_omni.py --audio-only --img-stem conv --ref-size 224 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth --ap-cache /data2/kato/dataset/ap_cache_fsd50k_gen \
+    --out ./result/ckpts_omni_aud --epochs 10 --epoch-steps 2000 --batch-size 128 --lr 3e-4 \
+    --presence-weight 0.5 --align-weight 1.0 --distill-weight 1.0
+# 5. Evaluate both in one model (image: VP val targets, audio: FSD50K val and eval clips)
+python tools/train_omni.py --img-stem conv --ref-size 224 \
+    --base-ckpt ./result/ckpts_minipilot/best_model.pth --ap-cache /data2/kato/dataset/ap_cache_fsd50k_gen \
+    --out ./result/ckpts_omni_aud --eval-only \
+    --resume-image ./result/ckpts_omni_img/best_image.pth --resume-audio ./result/ckpts_omni_aud/best_audio.pth
+# Heatmaps next to the text / VP / AP models
+python tools/vis_omni.py --omni-ckpt ./result/ckpts_omni_img/best_image.pth \
+    --omni-audio-ckpt ./result/ckpts_omni_aud/best_audio.pth --out ./analysis/omni/heatmap_airplane.png
+```
+
+What was tried, run by run, is in [docs/omni_prompt_pilot.md](docs/omni_prompt_pilot.md). Starting from raw 16×16 patches at 112px, each of the following helped the image prompt: 20 instead of 10 epochs (+2.0–2.6pt PA), the convolutional stem (+1.6–2.0pt) and the 224px crop (+0.4–1.1pt). LoRA on the MiniLM attention did not help (+0.1–0.3pt, train loss unchanged). A separate GCA per modality (`--img-gca`, `--aud-gca`) gave +1.8–2.7pt PA for the image prompt. For audio it overfit after one epoch and left the clip-level PA 2.9pt lower. The shared GCA is kept, so the three prompt types go through the same GCA and head. The results are in [Result → Omni prompt](#omni-prompt-experimental).
+
+---
+
 ## Attention Distillation (`--attn-distil`)
 
 With `--teacher steervit` or `--teacher both`, in addition to the output heatmap, the **Self-Attention (SA)** and **Cross-Attention (CA)** distributions of each Transformer block can also be distilled from the teacher.
@@ -843,6 +914,7 @@ MiniPilot/
   configs/                # default settings for all parameters and paths (config.yaml / config_tiny.yaml / config_distill.yaml)
   model.py                # GatedCrossAttn / TinyViTBackbone / EfficientFormerV2Backbone
                           # FastViTBackbone / MobileViTXXSBackbone / TinySteerViT
+                          # VisualPromptPilot / AudioPromptPilot / OmniPromptPilot
                           # TeacherCache / MultiTeacherCache / MaskCache
                           # AttnDistilLoss / HeatmapSoftCELoss
                           # TEXT_ENCODERS / VISION_ENCODERS
@@ -864,6 +936,13 @@ MiniPilot/
     precompute_audio.py   # audio-prompt clip / target index and mn10 token cache (FSD50K)
     train_ap.py           # audio-prompt MiniPilot training / evaluation
     vis_ap.py             # audio-prompt sample heatmaps (spectrogram / audio / text)
+    precompute_mel.py     # log-mel cache for the omni audio prompt
+    gen_audio.py          # AudioLDM2 training clips for the omni audio prompt (generate / filter / cache)
+    train_omni.py         # omni-prompt MiniPilot training / evaluation (image crop / log-mel into MiniLM)
+    vis_omni.py           # omni-prompt heatmaps next to the text / VP / AP models
+    vis_omni_gca.py       # omni image prompt with the shared vs. a separate GCA
+    vis_loss_diagram.py   # figures of the omni losses (docs/images/omni_losses)
+    vis_teacher_inputs.py # inputs and teachers of MiniPilot / omni (docs/images/omni_losses)
     build_presence_index.py # presence index: present / absent names per train image, absent expressions, val pairs
     vg_neg_check.py       # error rate of the VG absent names (checked against VG images that are also in COCO)
     eval_presence.py      # presence AUROC / accuracy (presence val + RefCOCO val), also for SteerViT
@@ -872,6 +951,7 @@ MiniPilot/
     plot_model_size.py    # assets/model_size_comparison.png (size / FLOPs / mean PA vs SteerViT)
   docs/
     ablation.md           # intermediate models, pilots, options that did not help, analysis index
+    omni_prompt_pilot.md  # omni prompt: training method, losses and every run
   analysis/               # per-analysis results (GCA layers / heads, expression types, GQA, temperature)
   requirements.txt        # requirements
   train.sh                # training (bash train.sh minipilot [dataset])

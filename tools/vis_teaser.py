@@ -2,11 +2,14 @@
 vis_teaser.py - README 冒頭の図: 1 組のプロンプト (既定 airplane) を、その物体が写っている画像と写っていない画像に入れる
 
 列 (横並び) = DINOv3 attention (プロンプトなし: 凍結 DINOv3 の最終ブロックで CLS が各パッチに向ける attention の
-ヘッド平均) | text (カテゴリ名) | visual prompt (参照の 112px 切り出し) | audio prompt (FSD50K eval クリップ)。
+ヘッド平均) | text (カテゴリ名) | visual prompt (参照の切り出し) | audio prompt (FSD50K eval クリップ)。
+visual / audio の列は OmniPromptPilot (--omni-ckpt の画像用と --omni-audio-ckpt の音声用) の出力。
+--omni-ckpt "" なら専用モデル (VP / AP) の出力にする。
 上段に各列のプロンプト、その下に 4 枚の画像 (COCO val2017) を 2×2 で並べる。4 枚すべてに同じプロンプトを使う。
 
 プロンプト: 参照と音声クリップは、そのカテゴリの val target のうち評価の固定の組で一番よく当たるもの
-(text / visual / audio の argmax がすべて GT bbox に入り、3 つの AHP の最小値が最大) に固定していた組。
+(text / VP / AP の argmax がすべて GT bbox に入り、3 つの AHP の最小値が最大) に固定していた組。Omni を描くときも
+  選ぶのは VP / AP で、Omni に都合の良いプロンプトは選ばない。
 画像: --images (VP キャッシュ vp_cache_coco/val の target 番号)。既定は飛行機あり 2 枚 (飛行機だけ / 手前にジープとバイク、奥に飛行機)、
 飛行機なし 2 枚 (列車 / 猫)。
 色: DINOv3 は画像ごとに最大値で正規化。プロンプトの 3 列は全パネル共通のスケール (上限 = 3 列の全パネルの最大値)。
@@ -41,7 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dataset as D  # noqa: E402
 import precompute_audio as PA  # noqa: E402
-from model import AudioPromptPilot, presence_score, sa_cls_dist  # noqa: E402
+from model import AudioPromptPilot, OmniPromptPilot, presence_score, sa_cls_dist  # noqa: E402
 from train_ap import APCache, APDataset  # noqa: E402
 from train_vp import DEVICE, VPCache, VPDataset, build_model, patch_masks  # noqa: E402
 
@@ -75,10 +78,55 @@ def heat_overlay(ax, img: Image.Image, heat: np.ndarray, grid: int, vmax: float 
     ax.axis("off")
 
 
+def omni_logits(args, base, vc, vds, ref_mode, ti0, j_clip, images, n_clips):
+    """OmniPromptPilot の (visual, audio) のロジットを画像ごとに返す。プロンプトは target ti0 の参照とクリップ j_clip。"""
+    ick = torch.load(args.omni_ckpt, map_location=DEVICE, weights_only=True)
+    ack = torch.load(args.omni_audio_ckpt, map_location=DEVICE, weights_only=True)
+    oa, st_aud = ick["args"], ack["omni_state"]
+    mm = json.load(open(os.path.join(args.ap_cache, "mel_meta.json")))
+    om = OmniPromptPilot(base, ref_size=oa["ref_size"], n_mels=mm["n_mels"], audio_ch=oa["audio_ch"],
+                         mel_mean=mm["mean"], mel_std=mm["std"], img_stem=oa.get("img_stem", "patch"),
+                         lora_rank=oa.get("lora_rank", 0), img_gca=oa.get("img_gca", False),
+                         aud_gca=any(k.startswith("aud_gca.") for k in st_aud)).to(DEVICE)
+
+    def load(st, skip):
+        """skip = もう一方のモダリティだけが使う重みの接頭辞 (無くてもよい)。"""
+        miss = om.load_state_dict(st, strict=False).missing_keys
+        bad = [k for k in miss if (not k.startswith("base.") or ".experts." in k)
+               and "_distill." not in k and not k.startswith(skip)]
+        assert not bad, f"チェックポイントに無い重み: {bad[:5]}"
+        om.eval()
+
+    # 参照は Omni の学習と同じ大きさ (ref_size) で読む。選ばれる参照は vds と同じ
+    ods = VPDataset(vc, fixed_ref=True, seed=0, ref_mode=ref_mode, ref_size=oa["ref_size"])
+    assert ods.ref_index(ti0) == vds.ref_index(ti0)
+    _, ref, box, _, _ = ods[ti0]
+    ref, box = ref[None].to(DEVICE), box[None].to(DEVICE)
+    mel = np.memmap(os.path.join(args.ap_cache, "mel.dat"), dtype="float16", mode="r",
+                    shape=(n_clips, mm["max_frames"], mm["n_mels"]))[j_clip]
+    mel = torch.from_numpy(np.asarray(mel, dtype=np.float32))[None].to(DEVICE)
+    m = torch.tensor([int(np.load(os.path.join(args.ap_cache, "mel_len.npy"))[j_clip])], device=DEVICE)
+    imgs = torch.stack([ods[ti][0] for ti in images]).to(DEVICE)
+    b = len(images)
+    # 重みを入れ替えるので autocast は分ける (autocast は変換した重みを抜けるまでキャッシュする)
+    load(ick["omni_state"], "aud_gca.")
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        lv = om.forward_image(imgs, ref.expand(b, -1, -1, -1), box.expand(b, -1))
+    # 音声の経路は画像の入口 (img_*) を使わず、構成 (形) が違うこともあるので読まない
+    load({k: v for k, v in st_aud.items() if not k.startswith("img_")}, "img_")
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        la = om.forward_audio(imgs, mel.expand(b, -1, -1), m.expand(b))
+    return list(zip(lv.float().cpu().numpy(), la.float().cpu().numpy()))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--vp-ckpt", default="./result/ckpts_vp_mix_crop112_presence/best_model.pth")
     p.add_argument("--ap-ckpt", default="./result/ckpts_ap_mn10_crop_presence/best_model.pth")
+    p.add_argument("--omni-ckpt", default="./result/ckpts_omni_img20_conv224/best_image.pth",
+                   help='visual prompt の列に使う Omni のチェックポイント ("" なら VP / AP を描く)')
+    p.add_argument("--omni-audio-ckpt", default="./result/ckpts_omni_ao_gen/best_audio.pth",
+                   help="audio prompt の列に使う Omni のチェックポイント")
     p.add_argument("--vp-cache", default="/data2/kato/dataset/vp_cache_coco")
     p.add_argument("--ap-cache", default="/data2/kato/dataset/ap_cache_fsd50k")
     p.add_argument("--img-cache", default="/data2/kato/dataset/img_cache_224")
@@ -153,6 +201,9 @@ def main():
     for ti in images:
         heats.append(run(ti, ref, box, tok, n))
         logits.append(run.logits)
+    if args.omni_ckpt:
+        omni = omni_logits(args, base, vc, vds, va.ref_mode, ti0, int(ads.fixed_clip[r0]), images, len(clips))
+        logits = [[lg[0], *o] for lg, o in zip(logits, omni)]
     # プロンプトの 3 列はロジット (または底上げを引いて σ(s) を掛けたもの) で色付けし、全パネル共通のスケールにする。
     # softmax だと物体がない画像でも合計 1 なのでどこかに山ができてしまう
     for h, lg in zip(heats, logits):
@@ -165,7 +216,9 @@ def main():
     for ti, lg in zip(images, logits):
         print(f"  ti={ti} ({vc.cat_names[int(vc.t_cat[ti])]})  logit max="
               f"{lg[0].max():.2f}/{lg[1].max():.2f}/{lg[2].max():.2f}  logit mean="
-              f"{lg[0].mean():.2f}/{lg[1].mean():.2f}/{lg[2].mean():.2f}", flush=True)
+              f"{lg[0].mean():.2f}/{lg[1].mean():.2f}/{lg[2].mean():.2f}  σ(s)="
+              + "/".join(f"{float(torch.sigmoid(presence_score(torch.from_numpy(z)[None], base.presence_topk))[0]):.2f}"
+                         for z in lg), flush=True)
 
     ref_img = Image.open(os.path.join(vds.crop_dir, str(j // 1000), f"{j}.jpg")).convert("RGB")
     wav = PA._load_wav(os.path.join(PA.FSD_ROOT, "FSD50K.eval_audio", clip["fname"] + ".wav"))

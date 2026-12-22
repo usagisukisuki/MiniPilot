@@ -883,6 +883,290 @@ class AudioPromptPilot(nn.Module):
         return {k: v for k, v in self.state_dict().items() if not k.startswith("base.")}
 
 
+class _ModalSwitch(nn.Module):
+    """BertLayer の FFN 部分 (intermediate / output) をモダリティで切り替える (OmniDeBERTa §3.4 の固定ルーティング)。
+    text = 元のモジュール (凍結、そのまま)、image / audio = その複製 (学習する)。state.mode で選ぶ。"""
+
+    def __init__(self, text: nn.Module, state, modalities: tuple[str, ...]):
+        import copy
+        super().__init__()
+        self.text = text
+        self.experts = nn.ModuleDict({m: copy.deepcopy(text) for m in modalities})
+        for p in self.experts.parameters():
+            p.requires_grad_(True)
+        self._state = [state]          # リストに入れて submodule 扱いを避ける
+
+    def forward(self, *args, **kwargs):
+        mode = self._state[0].mode
+        return (self.text if mode == "text" else self.experts[mode])(*args, **kwargs)
+
+
+class _LoRA(nn.Module):
+    """低ランクの差分 x → B(A(x)) · alpha / r。B は 0 で初期化 (最初は元の Linear と同じ出力)。"""
+
+    def __init__(self, d_in: int, d_out: int, r: int, alpha: float):
+        super().__init__()
+        self.A = nn.Linear(d_in, r, bias=False)
+        self.B = nn.Linear(r, d_out, bias=False)
+        nn.init.kaiming_uniform_(self.A.weight, a=5 ** 0.5)
+        nn.init.zeros_(self.B.weight)
+        self.scale = alpha / r
+
+    def forward(self, x):
+        return self.B(self.A(x)) * self.scale
+
+
+class _ModalLoRA(nn.Module):
+    """attention の Linear (凍結、テキストと共有) に、選んだモダリティのときだけ LoRA の差分を足す。
+    パラメータ名に ".experts." を入れて、FFN の複製と同じく trainable_state_dict に入れる。"""
+
+    def __init__(self, text: nn.Linear, state, modalities: tuple[str, ...], r: int, alpha: float):
+        super().__init__()
+        self.text = text
+        self.experts = nn.ModuleDict({m: _LoRA(text.in_features, text.out_features, r, alpha) for m in modalities})
+        self._state = [state]
+
+    def forward(self, x):
+        y = self.text(x)
+        mode = self._state[0].mode
+        return y + self.experts[mode](x).to(y.dtype) if mode in self.experts else y
+
+
+class OmniPromptPilot(nn.Module):
+    """
+    MiniLM を画像パッチと音声の入力にも使う MiniPilot (OmniDeBERTa, arXiv 2612.11176 を参考)。
+
+    プロンプトは 1 つのモダリティだけ (画像 or 音声)。どちらも MiniLM (BertModel) の inputs_embeds に入れ、出力の
+    トークン列を MiniPilot のテキスト用の connector → GCA → lin_seg_head (すべて凍結) にそのまま通す。
+      画像: 参照の切り出し (ref_size px) → 16×16 の生パッチ → img_patch (Conv2d、DINOv3 の patch_embed で初期化)
+            → LayerNorm、+ 行 / 列の位置埋め込み + bbox 内のパッチに img_box。[CLS] [IMG] p… [/IMG] [SEP]
+      音声: 128 bin の log-mel (16 kHz、hop 10 ms、tools/precompute_mel.py) → Conv2d 3×3 stride 2 を 2 段 → Linear
+            → LayerNorm (40 ms で 1 トークン)。[CLS] [AUD] f… [/AUD] [SEP]
+      全トークンにモダリティ埋め込みを足す。位置は BERT の 1 次元の位置 (自動) をそのまま使う。
+    MiniLM: 注意層は凍結して共用。FFN (intermediate + output (LayerNorm を含む)) をモダリティごとに複製して学習する
+            (_ModalSwitch)。テキストは元の FFN を通るので、テキストの経路は変わらない。
+    学習するもの: 画像 / 音声の stem、位置埋め込み、[IMG] [/IMG] [AUD] [/AUD]、モダリティ埋め込み、FFN の複製。
+    """
+
+    MODALITIES = ("image", "audio")
+
+    def __init__(self, base: "TinySteerViT", ref_size: int = 224, n_mels: int = 128, audio_ch: int = 64,
+                 mel_mean: float = 0.0, mel_std: float = 1.0, emb_scale: float = 0.05, d_audio_teacher: int = 0,
+                 img_stem: str = "patch", lora_rank: int = 0, lora_modalities: tuple[str, ...] = ("image",),
+                 img_gca: bool = False, aud_gca: bool = False):
+        super().__init__()
+        assert img_stem in ("patch", "conv"), img_stem
+        self.img_stem = img_stem
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        tm = base.text_model
+        d = tm.config.hidden_size
+        self.d, self.ref_size, self.n_mels = d, ref_size, n_mels
+        # conv の入口は ref_size に関わらず 7×7 のトークンにする (112 → 16 倍 = 4 段、224 → 32 倍 = 5 段)
+        self.patch = 16 if img_stem == "patch" else max(16, ref_size // 7)
+        self.grid = ref_size // self.patch
+        self.mel_mean, self.mel_std = mel_mean, mel_std
+
+        # 画像の stem: DINOv3 の patch_embed (ViT-S/16、384 次元) で初期化 → LayerNorm で単語埋め込みの大きさに揃える
+        #   img_stem="conv": 生パッチの線形 1 層の代わりに、3×3 stride 2 の畳み込み 4 段 (16 倍に縮小) + 1×1
+        #   (Xiao et al. 2021 "Early Convolutions Help Transformers See Better" の畳み込みの入口)。こちらは乱数で初期化
+        pe = base.vision_model.trunk.patch_embed.proj
+        if img_stem == "conv":
+            n_down = self.patch.bit_length() - 1                     # 16 → 4 段、32 → 5 段
+            assert 2 ** n_down == self.patch, self.patch
+            ch, layers, c_in = (48, 96, 192, 384, 384, 384)[:n_down], [], 3
+            for c in ch:
+                layers += [nn.Conv2d(c_in, c, 3, 2, 1, bias=False), nn.BatchNorm2d(c), nn.ReLU(inplace=True)]
+                c_in = c
+            self.img_patch = nn.Sequential(*layers, nn.Conv2d(c_in, d, 1))
+        else:
+            self.img_patch = nn.Conv2d(3, d, self.patch, self.patch)
+            if pe.weight.shape == self.img_patch.weight.shape:
+                self.img_patch.load_state_dict(pe.state_dict())
+        self.img_norm = nn.LayerNorm(d)
+        self.img_row = nn.Parameter(torch.randn(self.grid, d) * 0.02)
+        self.img_col = nn.Parameter(torch.randn(self.grid, d) * 0.02)
+        self.img_box = nn.Parameter(torch.randn(d) * 0.02)
+        # 音声の stem (OmniDeBERTa §3.2): 3×3 stride 2 を 2 段 → 周波数方向をまとめて Linear
+        self.aud_conv = nn.Sequential(nn.Conv2d(1, audio_ch, 3, 2, 1), nn.GELU(),
+                                      nn.Conv2d(audio_ch, audio_ch, 3, 2, 1), nn.GELU())
+        self.aud_proj = nn.Linear(audio_ch * ((n_mels + 3) // 4), d)
+        self.aud_norm = nn.LayerNorm(d)
+        for ln in (self.img_norm, self.aud_norm):
+            nn.init.constant_(ln.weight, emb_scale)       # 単語埋め込みの標準偏差 (~0.056) 程度にする
+        # 区切りトークンとモダリティ埋め込み。区切りは [SEP] の単語埋め込みで初期化
+        we = tm.embeddings.word_embeddings.weight
+        sep = we[base.tokenizer.sep_token_id].detach().clone().cpu()
+        self.markers = nn.Parameter(sep[None].repeat(4, 1) + torch.randn(4, d) * 0.01)  # [IMG] [/IMG] [AUD] [/AUD]
+        self.modality = nn.Parameter(torch.zeros(len(self.MODALITIES), d))
+        self.register_buffer("cls_sep", torch.stack([we[base.tokenizer.cls_token_id], we[base.tokenizer.sep_token_id]]
+                                                    ).detach().clone(), persistent=False)
+        # FFN の複製 (モダリティごと)
+        self._mode = type("Mode", (), {"mode": "text"})()
+        for layer in tm.encoder.layer:
+            layer.intermediate = _ModalSwitch(layer.intermediate, self._mode, self.MODALITIES)
+            layer.output = _ModalSwitch(layer.output, self._mode, self.MODALITIES)
+            # attention の LoRA (lora_rank > 0): q / k / v / 出力の Linear に、lora_modalities のときだけ差分を足す
+            if lora_rank > 0:
+                att = layer.attention
+                for obj, name in ((att.self, "query"), (att.self, "key"), (att.self, "value"), (att.output, "dense")):
+                    setattr(obj, name, _ModalLoRA(getattr(obj, name), self._mode, tuple(lora_modalities),
+                                                  lora_rank, 2.0 * lora_rank))
+        # モダリティ用の GCA (img_gca / aud_gca=True): テキスト用の GCA を複製して学習する (connector とヘッドは共有のまま)
+        import copy
+        self.img_gca = self.aud_gca = None
+        for flag, attr in ((img_gca, "img_gca"), (aud_gca, "aud_gca")):
+            if flag:
+                setattr(self, attr, copy.deepcopy(base.vision_model.gated_cross_attn))
+                for p in getattr(self, attr).parameters():
+                    p.requires_grad_(True)
+        self._teacher_cache: dict[str, torch.Tensor] = {}
+        # 蒸留用のヘッド (学習時だけ使う、OmniDeBERTa §4.1 の教師特徴の予測に相当)
+        #   img_distill: MiniLM の画像トークンの出力 → 凍結 DINOv3 の参照のパッチ特徴
+        #   aud_distill: MiniLM の音声トークン (8 個 = 320 ms ごとの平均) → mn10 のトークン (d_audio_teacher 次元)
+        d_vis = base.vision_model.trunk.embed_dim
+        self.img_distill = nn.Linear(d, d_vis)
+        self.aud_distill = nn.Linear(d, d_audio_teacher) if d_audio_teacher else None
+
+    # ── プロンプトのトークン列 ────────────────────────────────────────────────────
+    def _wrap(self, x: torch.Tensor, valid: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """(B, T, d) + 有効 (B, T) → [CLS] [M] x [/M] [SEP] (B, T + 4, d)、attention_mask (B, T + 4)。
+        有効でないトークン (音声の長さより後ろ) は mask だけで落とす ([/M] [SEP] は末尾に置く)。"""
+        B = x.shape[0]
+        cls, sep = (t.to(x.dtype).expand(B, 1, -1) for t in self.cls_sep[:, None, :])
+        o, c = (self.markers[2 * m + k].to(x.dtype).expand(B, 1, -1) for k in (0, 1))
+        seq = torch.cat([cls, o, x, c, sep], 1) + self.modality[m].to(x.dtype)
+        one = torch.ones(B, 2, dtype=torch.long, device=x.device)
+        return seq, torch.cat([one, valid.long(), one], 1)
+
+    def embed_image(self, ref: torch.Tensor, box: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """参照 (B, 3, S, S) + 切り出し内の相対 xyxy bbox (B, 4) → inputs_embeds, attention_mask。"""
+        x = self.img_patch(ref)                                    # (B, d, g, g)
+        B, _, g, _ = x.shape
+        x = self.img_norm(x.flatten(2).transpose(1, 2))            # (B, g*g, d)
+        pos = (self.img_row[:g, None, :] + self.img_col[None, :g, :]).reshape(g * g, -1)
+        inb = box_to_patch_mask(box.float(), g).view(B, -1, 1)
+        x = x + pos.to(x.dtype) + inb.to(x.dtype) * self.img_box.to(x.dtype)
+        return self._wrap(x, torch.ones(B, g * g, dtype=torch.bool, device=x.device), 0)
+
+    def embed_audio(self, mel: torch.Tensor, mel_len: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """log-mel (B, T, n_mels) + フレーム数 (B,) → inputs_embeds, attention_mask (40 ms で 1 トークン)。"""
+        x = (mel.float() - self.mel_mean) / self.mel_std
+        x = self.aud_conv(x.unsqueeze(1))                          # (B, C, T/4, F/4)
+        x = self.aud_proj(x.permute(0, 2, 1, 3).flatten(2))        # (B, T/4, d)
+        x = self.aud_norm(x)
+        n = (mel_len + 3) // 4
+        valid = torch.arange(x.shape[1], device=x.device)[None, :] < n[:, None]
+        return self._wrap(x * valid.unsqueeze(-1).to(x.dtype), valid, 1)
+
+    def encode(self, emb: torch.Tensor, mask: torch.Tensor, modality: str) -> torch.Tensor:
+        """inputs_embeds → MiniLM の最終層 (B, L, d)。FFN はそのモダリティの複製を使う。"""
+        self._mode.mode = modality
+        try:
+            return self.base.text_model(inputs_embeds=emb, attention_mask=mask,
+                                        token_type_ids=torch.zeros_like(mask)).last_hidden_state
+        finally:
+            self._mode.mode = "text"
+
+    # ── ヒートマップ ──────────────────────────────────────────────────────────────
+    def heat(self, images: torch.Tensor, h: torch.Tensor, mask: torch.Tensor,
+             gcas: nn.Module | None = None) -> torch.Tensor:
+        """MiniLM の出力 → テキスト用の connector → GCA → lin_seg_head (凍結) → パッチの logits (B, grid²)。
+        gcas: 使う GCA の組 (None = テキスト用の凍結した GCA)。"""
+        b = self.base
+        kv = b.connector(h)
+        pad = (mask == 0) if b.gca_mask else None
+        feats = b.vision_model(images, kv, attn_mask=pad, gcas=gcas)
+        return b.lin_seg_head(feats[:, b.vision_model.trunk.num_prefix_tokens:]).squeeze(-1)
+
+    @staticmethod
+    def pool(h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """sentence-transformers と同じ平均プーリング → L2 正規化。"""
+        m = mask.unsqueeze(-1).to(h.dtype)
+        return F.normalize((h * m).sum(1) / m.sum(1).clamp(min=1), dim=-1)
+
+    def forward_image(self, images, ref, box, return_emb: bool = False):
+        """return_emb=True → (logits, 文埋め込み, MiniLM の出力 (B, L, d), attention_mask)。"""
+        emb, mask = self.embed_image(ref, box)
+        h = self.encode(emb, mask, "image")
+        z = self.heat(images, h, mask, gcas=self.img_gca)
+        return (z, self.pool(h, mask), h, mask) if return_emb else z
+
+    def forward_audio(self, images, mel, mel_len, return_emb: bool = False):
+        emb, mask = self.embed_audio(mel, mel_len)
+        h = self.encode(emb, mask, "audio")
+        z = self.heat(images, h, mask, gcas=self.aud_gca)
+        return (z, self.pool(h, mask), h, mask) if return_emb else z
+
+    def distill_image_loss(self, h: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        """MiniLM の画像トークン → img_distill と、凍結 DINOv3 の参照のパッチ特徴 (最終層) の 1 − cos の平均。"""
+        vm = self.base.vision_model
+        with torch.no_grad():
+            tgt = vm(ref, None, gcas=nn.ModuleDict())[:, vm.trunk.num_prefix_tokens:].float()
+        n, g = tgt.shape[1], self.grid
+        if n != g * g:                                             # 教師のパッチが細かい (224 → 14×14) ときは平均して 7×7 に
+            tg = int(round(n ** 0.5))
+            tgt = F.adaptive_avg_pool2d(tgt.transpose(1, 2).reshape(tgt.shape[0], -1, tg, tg), g)
+            tgt = tgt.flatten(2).transpose(1, 2)
+            n = g * g
+        pred = self.img_distill(h[:, 2:2 + n]).float()
+        return (1 - F.cosine_similarity(pred, tgt, dim=-1)).mean()
+
+    def distill_audio_loss(self, h: torch.Tensor, mask: torch.Tensor, tok: torch.Tensor,
+                           tok_len: torch.Tensor) -> torch.Tensor:
+        """MiniLM の音声トークン (40 ms ごと) を 8 個ずつ平均 (= mn10 の 1 トークン、320 ms) → aud_distill と、
+        mn10 のトークン tok (B, K, d_audio_teacher) の 1 − cos。tok_len より後ろの教師は使わない。"""
+        valid = mask[:, 2:-2].to(h.dtype)                         # 音声トークンの有効 (B, T')
+        x = h[:, 2:-2] * valid.unsqueeze(-1)
+        T, K = x.shape[1], tok.shape[1]
+        seg = torch.arange(T, device=h.device) // 8                 # 学習トークン → mn10 トークンの番号
+        A = (seg[None, :] == torch.arange(K, device=h.device)[:, None]).to(h.dtype)  # (K, T')
+        s = torch.einsum("kt,btd->bkd", A, x)
+        c = torch.einsum("kt,bt->bk", A, valid)
+        pred = self.aud_distill((s / c.clamp(min=1).unsqueeze(-1)).float()).float()
+        use = (torch.arange(K, device=h.device)[None, :] < tok_len[:, None]) & (c > 0)
+        cos = F.cosine_similarity(pred, tok.float(), dim=-1)
+        return ((1 - cos) * use).sum() / use.sum().clamp(min=1)
+
+    @torch.no_grad()
+    def text_embedding(self, texts: list[str]) -> torch.Tensor:
+        """凍結した MiniLM (テキストの経路) の文埋め込み (L2 正規化、(len(texts), d))。名前ごとにキャッシュする。"""
+        new = [t for t in dict.fromkeys(texts) if t not in self._teacher_cache]
+        if new:
+            dev = self.cls_sep.device
+            tok = self.base.tokenizer(new, padding=True, truncation=True, max_length=128, return_tensors="pt")
+            tok = {k: v.to(dev) for k, v in tok.items()}
+            h = self.base.text_model(**tok).last_hidden_state.float()
+            for t, e in zip(new, self.pool(h, tok["attention_mask"])):
+                self._teacher_cache[t] = e
+        return torch.stack([self._teacher_cache[t] for t in texts])
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.base.eval()          # 凍結部分は常に eval (MiniLM の FFN の複製も dropout なし)
+        return self
+
+    def trainable_state_dict(self) -> dict:
+        return {k: v for k, v in self.state_dict().items()
+                if not k.startswith("base.") or ".experts." in k}
+
+
+class _PromptView:
+    """train_vp.evaluate / train_ap.evaluate に OmniPromptPilot を渡すための薄い包み (model(img, …) と .base)。"""
+
+    def __init__(self, model: OmniPromptPilot, modality: str):
+        self.m, self.base = model, model.base
+        self.fn = model.forward_image if modality == "image" else model.forward_audio
+
+    def eval(self):
+        self.m.eval()
+        return self
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
 def presence_score(logits: torch.Tensor, topk: int = 0) -> torch.Tensor:
     """パッチのロジット (B, N) → 画像全体の「写っている」スコア (B,) = log mean exp(z)。
     σ(score) が写っている確率。softmax の損失はロジットの全体の高さに無関係なので、高さはこれで決める。
