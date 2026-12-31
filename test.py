@@ -1,8 +1,7 @@
 """
-test.py - CORE Benchmark Evaluation: TinySteerViT vs SteerViT
+test.py - 文で指した場所を当てる評価 (referring localization): TinySteerViT vs SteerViT
 
-CORE (COnditional REtrieval) ベンチマーク (SteerViT 論文 arXiv:2604.02327) の
-代替評価として RefCOCO val/testA/testB を使用する。
+RefCOCO / RefCOCO+ / RefCOCOg / VG / GQA を使う。SteerViT の論文の CORE (画像検索) は別の評価で、tools/eval_core.py で測る。
 
 評価指標:
   PA   (Pointing Accuracy)     : argmax heatmap patch の中心が GT bbox 内 → hit
@@ -677,7 +676,7 @@ def parse_args():
 
     cfg_defaults = _config_defaults(pre_args.config)
 
-    p = argparse.ArgumentParser(description="CORE benchmark evaluation")
+    p = argparse.ArgumentParser(description="Referring localization evaluation")
     p.add_argument("--config",      type=str, default=None,
                    help="YAML config ファイル (CLI 引数で上書き可)")
     # ── Paths ──────────────────────────────────────────────────────────────
@@ -842,7 +841,7 @@ def main():
     tee = _Tee(txt_log_path)
 
     print(f"\n{'=' * 65}")
-    print(f"  CORE Benchmark Evaluation")
+    print(f"  Referring Localization Evaluation")
     print(f"  dataset : {args.dataset}")
     print(f"  splits  : {splits}")
     print(f"  ckpt    : {args.ckpt}")

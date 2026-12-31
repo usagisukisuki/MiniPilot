@@ -135,10 +135,9 @@ python train.py --config configs/config.yaml --vis-samples probes.json --vis-eve
 
 ---
 
-## Evaluation (CORE Benchmark)
+## Evaluation
 
-As a proxy for the CORE (COnditional REtrieval) benchmark from the paper (arXiv:2604.02327),
-Pointing Accuracy is measured on RefCOCO / RefCOCO+ / RefCOCOg / Visual Genome / GQA.
+Referring localization: Pointing Accuracy is measured on RefCOCO / RefCOCO+ / RefCOCOg / Visual Genome / GQA with `test.py`. CORE, the conditional retrieval benchmark of the SteerViT paper (arXiv:2604.02327), is a different evaluation: `tools/eval_core.py` ([results](results.md#core-conditional-image-retrieval)).
 
 The text encoder is restored automatically from the checkpoint.
 
@@ -194,7 +193,7 @@ MiniPilot/
                           # TeacherRowIndex / _TeacherRowWrapper (teacher-cache rows)
                           # _CappedConcatSampler (--vg-per-epoch) / _AugmentWrapper (--augment)
   train.py                # training script
-  test.py                 # CORE benchmark evaluation script
+  test.py                 # referring localization evaluation (PA / AHP)
   tools/
     build_img_cache.py    # resized image cache (--img-cache)
     precompute_teacher.py # SteerViT teacher cache (--teacher-cache)
@@ -226,6 +225,9 @@ MiniPilot/
     vis_teacher_inputs.py # inputs and teachers of MiniPilot / omni (docs/images/omni_losses)
     build_presence_index.py # presence index: present / absent names per train image, absent expressions, val pairs
     vg_neg_check.py       # error rate of the VG absent names (checked against VG images that are also in COCO)
+    eval_core.py          # CORE: conditional image retrieval, MiniPilot and SteerViT
+    eval_mosaic.py        # MOSAIC: attention vs the mask of the named class (rebuilt from VOC2012)
+    eval_visa_text.py     # VisA anomaly segmentation from a text, MiniPilot and SteerViT
     eval_presence.py      # presence AUROC / accuracy (presence val + RefCOCO val), also for SteerViT
     vis_presence.py       # heatmaps for present / absent prompts (assets/presence_examples.png)
     eval_by_type.py       # PA / AHP by expression type (spatial, color, short, long, …) vs SteerViT

@@ -13,7 +13,7 @@ MiniPilot points at what you ask for in an image. It is a small model distilled 
 </p>
 
 - **Smaller**: 10.7% of SteerViT's parameters and 7.9% of its FLOPs. Only 5.6M parameters are trained.
-- **More accurate**: higher mean PA and AHP than SteerViT.
+- **Accurate localization**: higher mean PA and AHP than SteerViT. SteerViT is still ahead on conditional retrieval (CORE) and on MVTec AD.
 - **Multimodal**: MiniPilot-Omni takes a text, a box in another image or a sound clip in one model.
 - **Trains on one consumer GPU**: a single RTX 4090 (24GB).
 
@@ -36,6 +36,16 @@ PA is the share of samples where the heatmap peak falls inside the ground-truth 
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | SteerViT | 87.9 | 80.4 | 84.2 | 71.1 | 53.0 | 79.1 | 74.4 | 464.4M | 135.8G |
 | **MiniPilot** | **91.3** | **80.9** | **85.0** | **73.1** | **59.0** | **81.3** | **95.4** | **49.9M** | **10.7G** |
+
+### Benchmarks of the SteerViT paper
+
+Zero-shot, both models measured with the same scripts. CORE retrieves the image that contains the named object, MOSAIC checks whether the attention moves to the named object, and MVTec AD / VisA segment defects from a text.
+
+| Model | Input | FLOPs | CORE, top-1 | MOSAIC, PR-AUC | MVTec AD, PRO | VisA, PRO |
+|---|---:|---:|---:|---:|---:|---:|
+| SteerViT | 336 | 135.8G | **96.4** | 49.0 | **82.2** | 76.7 |
+| **MiniPilot** | 224 | 10.7G | 87.7 | 56.7 | 78.0 | 74.8 |
+| **MiniPilot** | 448 | 48.5G | 94.5 | **68.3** | 79.2 | **76.8** |
 
 ### Visual prompt (MiniPilot-Omni)
 

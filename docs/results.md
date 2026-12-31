@@ -2,7 +2,7 @@
 
 MiniPilot-Omni is MiniPilot plus the **Visual prompt** and the audio side of the **Omni prompt** below, in one checkpoint. The other prompt models in the tables are earlier versions, kept for comparison.
 
-Results of the CORE benchmark proxy evaluation (`test.sh`, best-val-loss checkpoint). Values are in %; bold marks the best value in each column. The intermediate models, pilots and analyses behind MiniPilot are in [docs/ablation.md](ablation.md).
+Results of the referring localization evaluation (`test.sh`, best-val-loss checkpoint). Values are in %; bold marks the best value in each column. The intermediate models, pilots and analyses behind MiniPilot are in [docs/ablation.md](ablation.md).
 
 - **MiniPilot**: DINOv3 ViT-S/16 + MiniLM-L6 (both frozen), GCA in blocks 6–11 with 8 heads, MLP connector, distilled from the SteerViT heatmap sharpened by the object mask, plus the presence loss on image–text pairs whose object is absent (see [Training MiniPilot](training.md#training-minipilot)). Trained on `--dataset steervit` (RefCOCO/+/g, VG, LVIS, Mapillary; no GQA) for 15 epochs, best val loss at epoch 13. The model without the presence loss is in [docs/ablation.md](ablation.md); the presence loss raises PA on 6 of 9 sets (+0.2–0.9pt; −0.2 / −0.6 / −0.2pt on RefCOCO testB, RefCOCO+ testB and RefCOCOg) and AHP on all of them except RefCOCO+ testB (unchanged). The visual / audio prompt models below are built on this MiniPilot checkpoint and also trained with the presence loss.
 - **SteerViT**: the original pretrained model (`steervit_dinov2_base.pth`, 336px input, 24×24 grid), evaluated with the same script.
@@ -69,6 +69,46 @@ Accuracy columns are the fraction of pairs the threshold s > 0 classifies correc
 
 Columns: SteerViT, MiniPilot without the presence loss and MiniPilot, each with a category name that is in the image, one that is not, and an expression for a category that is not. The opacity of each heatmap is σ(s) and the title shows p = σ(s), green when correct (p > 0.5 for a present prompt, ≤ 0.5 otherwise). SteerViT's σ(s) is low even for objects in the image (its best threshold is s > −2.14), so its heatmaps are faint. Made with `tools/vis_presence.py`.
 
+
+### CORE (conditional image retrieval)
+
+The main benchmark of the SteerViT paper: given an image and a text naming an object in it, retrieve another image of the same scene that contains the object, using only the global feature (CLS of the last block). Top-1 accuracy (%) over the 2,390 public images, with 95% intervals; "wrong text" names one of the other four objects of the scene. Made with `tools/eval_core.py`, which follows the official `core_eval.py`.
+
+| Model | Input | FLOPs | No text (original ViT) | Correct text | Wrong text | Correct text vs SteerViT |
+|---|---:|---:|---:|---:|---:|---:|
+| SteerViT (original) | 336 | 135.8G | 43.7 | **96.4** [95.6, 97.2] | 53.5 | — |
+| **MiniPilot** | 224 | 10.7G | 41.3 | 87.7 [86.3, 89.2] | 36.5 | −8.7 [−10.1, −7.4] |
+| **MiniPilot** | 336 | 24.7G | 45.2 | 93.7 [92.6, 94.7] | 37.7 | −2.7 [−3.6, −1.8] |
+| **MiniPilot** | 448 | 48.5G | 46.5 | 94.5 [93.5, 95.4] | 38.1 | −2.0 [−2.9, −1.1] |
+
+SteerViT reproduces the paper (96.0; DINOv2 43.7). MiniPilot was trained at 224px only and its loss never touches CLS, but the text still steers it. It loses to SteerViT at every input size. At 224px the misses are mostly small objects (trash can 54%, birdhouse 63%, TV remote 67%), and most of the gap closes with a larger input.
+
+### MOSAIC (does the attention follow the text?)
+
+Four images are stitched into a 2×2 mosaic, the text is the name of a class in it, and the CLS attention of the last block (mean over heads) is compared with the mask of that class: PR-AUC, mean over (mosaic, class) pairs. The mosaics of the paper are not public. These are rebuilt from the 1,449 VOC2012 segmentation val images (363 mosaics as in the paper, 1,825 pairs, random grouping). "Patch" uses the patch grid of each model as in the paper; "pixel" compares at 448×448, so it is the fair column between models with different grids. Made with `tools/eval_mosaic.py`.
+
+| Model | Input | No text, pixel | "person", patch | "person", pixel | "the person", pixel | Output heatmap, "person", pixel |
+|---|---:|---:|---:|---:|---:|---:|
+| SteerViT (original) | 336 | 15.7 | 49.0 | 49.0 | 56.0 | 62.3 |
+| **MiniPilot** | 224 | 19.6 | 65.4 | 56.7 | 57.3 | 65.6 |
+| **MiniPilot** | 336 | 20.0 | 66.4 | 64.0 | 64.8 | 74.3 |
+| **MiniPilot** | 448 | **20.4** | **68.9** | **68.3** | **69.4** | **78.8** |
+
+SteerViT is close to the paper (50.2; DINOv2 14.3, here 15.8 on patches). With "the" before the class name SteerViT gains 7pt, and at 224px the two models are nearly level (57.3 vs 56.0).
+
+### Anomaly segmentation from a text (MVTec AD, VisA)
+
+No training on defects. The anomaly map is the output heatmap, averaged over ten prompts such as "the anomaly in the <object>."; pixel AUROC / PRO / F1max at 512×512, mean over the categories (15 / 12). The paper publishes only the first prompt, so the other nine are ours. Made with `tools/eval_anomaly.py` and `tools/eval_visa_text.py`.
+
+| Model | Input | MVTec AUROC | MVTec PRO | MVTec F1max | VisA AUROC | VisA PRO | VisA F1max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SteerViT (paper) | 336 | 87.8 | 82.1 | 35.6 | 92.1 | 82.0 | 18.3 |
+| SteerViT (measured here) | 336 | **89.6** | **82.2** | **36.4** | **91.3** | 76.7 | **16.4** |
+| **MiniPilot** | 224 | 87.0 | 78.0 | 30.3 | 89.2 | 74.8 | 13.7 |
+| **MiniPilot** | 448 | 85.8 | 79.2 | 32.6 | 89.6 | **76.8** | 15.6 |
+
+- With few categories the intervals are wide. PRO against SteerViT: MVTec −4.1 [−7.8, −0.6] at 224px and −2.9 [−8.5, +1.6] at 448px; VisA −1.9 [−9.8, +7.1] and +0.0 [−8.8, +9.6].
+- On VisA our SteerViT is 5pt below the paper (candle 53.7, printed circuit boards 62.8–75.5). The prompts and object names of the paper are not published, so the cause is not known; against the paper's number MiniPilot is behind.
 
 ### Visual prompt
 

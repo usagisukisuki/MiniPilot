@@ -2,7 +2,7 @@
 
 How MiniPilot got from the first DINOv3 + MiniLM-L6 model to the current one, step by step. The final numbers are in the [results page](results.md); this page keeps every intermediate model, the pilots, the options that did not help, and the analyses behind each decision.
 
-All numbers are from the CORE benchmark proxy evaluation (`test.py` / `test.sh`, best-val-loss checkpoint). Values are in %; bold marks the best value in each column among the small models (excluding SteerViT).
+All numbers are from the referring localization evaluation (`test.py` / `test.sh`, best-val-loss checkpoint). Values are in %; bold marks the best value in each column among the small models (excluding SteerViT).
 
 - **PA** (Pointing Accuracy): fraction of samples where the center of the heatmap's argmax patch falls inside the GT bbox (↑)
 - **AHP** (Avg Heatmap Precision): fraction of heatmap mass inside the GT bbox (↑)
