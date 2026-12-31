@@ -15,8 +15,8 @@ MiniPilot のテキストエンコーダ (MiniLM-L6, `sentence-transformers/all-
 ## 前提: 元の MiniPilot の学習 (`train.py`)
 
 OmniPromptPilot は、学習済みの MiniPilot (presence 版、`result/ckpts_minipilot_presence/best_model.pth`) の上に作る。
-元の MiniPilot はテキストのプロンプト専用で、次のように学習している (README の
-[Training MiniPilot](../README.md#training-minipilot) も参照)。
+元の MiniPilot はテキストのプロンプト専用で、次のように学習している (
+[Training MiniPilot](training.md#training-minipilot) も参照)。
 
 ### モデル
 ```
@@ -494,4 +494,4 @@ FSD50K eval クリップ:
   これで 6 回目の画像 (PA 78.0 / 66.9 / 63.8) と 3 回目の音声 (eval クリップ PA 80.4、AHP 78.1、AUROC 87.2) がそのまま再現した。
 - 6 回目と同じ構成 (`--img-stem conv --ref-size 224`) で音声を学習し直したもの (`result/run_omni_ao_gen_conv224.sh`) は、
   best ep 2 で eval クリップ PA 78.1 / AHP 77.0、macro PA 65.9 / AHP 64.6、AUROC 85.9。音声の経路の初期値の乱数が変わるだけなので、
-  音声の数値は実行ごとに 2pt ほどぶれる。README には 3 回目のチェックポイントの数値を載せ、このぶれも書いた。
+  音声の数値は実行ごとに 2pt ほどぶれる。[results.md](results.md#omni-prompt-experimental) には 3 回目のチェックポイントの数値を載せ、このぶれも書いた。

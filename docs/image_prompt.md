@@ -51,6 +51,18 @@ DINOv3 に見本を通すのは、学習中に蒸留のお手本を作るとき�
 - VisA の差の 95% 区間: 他の欠陥 +9.4 [+5.6, +13.0]、正常 +11.3 [+6.7, +16.1]
 - MVTec は開発中に何度も見たので、VisA の方が公平な評価。VisA は最後に 1 回だけ測った。
 
+### 同じ種類の物を探す ([results.md](results.md#visual-prompt) と同じ問題)
+
+正解率 (PA)。`tools/eval_ip_category.py` で測った。
+
+| | COCO | LVIS | Mapillary |
+|---|---|---|---|
+| 元の Omni | 78.0% | 66.9% | 63.8% |
+| **残した方法** | 77.4% | **72.3%** | **64.7%** |
+| 差の 95% 区間 | −0.6 [−1.3, +0.0] | +5.3 [+4.5, +6.1] | +1.0 [+0.2, +1.8] |
+
+残した方法は、COCO の「種類と枠」を学習に使っていない (元の Omni は使っている)。
+
 ### 弱いところ
 - 欠陥の点数は 65 点前後で、実用にはまだ遠い。
 - 小さい欠陥に弱い。VisA の欠陥は多くの品目で画像の 0.2% 前後しかなく、1 〜 2 マス分しかない。
@@ -109,4 +121,5 @@ with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
 | `tools/pretrain_ip_distill.py` | 1. 蒸留だけの事前学習 |
 | `tools/train_image_prompt.py` | 2. 物探しの学習と、10 項目の評価 |
 | `tools/eval_anomaly_ip.py`、`tools/eval_visa_ip.py` | MVTec と VisA の評価 |
+| `tools/eval_ip_category.py` | 同じ種類の物を探す問題 (COCO / LVIS / Mapillary) の評価 |
 | `tools/vis_image_prompt.py` | ヒートマップの図 (`result/image_prompt/`) |

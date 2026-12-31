@@ -1,10 +1,13 @@
 """
 vis_teaser.py - README 冒頭の図: 1 組のプロンプト (既定 airplane) を、その物体が写っている画像と写っていない画像に入れる
 
+既定 (--map heatmap) は出力のヒートマップ。--map attention なら 4 列とも attention map (最終ブロックで CLS が各パッチに向ける
+attention のヘッド平均、画像ごとに最大値で正規化) にする。
+
 列 (横並び) = DINOv3 attention (プロンプトなし: 凍結 DINOv3 の最終ブロックで CLS が各パッチに向ける attention の
 ヘッド平均) | text (カテゴリ名) | visual prompt (参照の切り出し) | audio prompt (FSD50K eval クリップ)。
-visual / audio の列は OmniPromptPilot (--omni-ckpt の画像用と --omni-audio-ckpt の音声用) の出力。
---omni-ckpt "" なら専用モデル (VP / AP) の出力にする。
+text / visual / audio の列は MiniPilot-Omni (--merged-ckpt) の出力。--merged-ckpt "" なら改良前の Omni (--omni-ckpt の画像用と
+--omni-audio-ckpt の音声用)、さらに --omni-ckpt "" なら専用モデル (VP / AP) の出力にする。
 上段に各列のプロンプト、その下に 4 枚の画像 (COCO val2017) を 2×2 で並べる。4 枚すべてに同じプロンプトを使う。
 
 プロンプト: 参照と音声クリップは、そのカテゴリの val target のうち評価の固定の組で一番よく当たるもの
@@ -19,7 +22,7 @@ visual / audio の列は OmniPromptPilot (--omni-ckpt の画像用と --omni-aud
 画像は 4:3 に中央で切り出す。
 
 使い方:
-  bash tools/run_gpu0.sh tools/vis_teaser.py --out assets/heatmap_examples.png
+  bash tools/run_gpu0.sh tools/vis_teaser.py --prompt 4192 --out assets/heatmap_examples.png
 """
 from __future__ import annotations
 
@@ -44,7 +47,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dataset as D  # noqa: E402
 import precompute_audio as PA  # noqa: E402
-from model import AudioPromptPilot, OmniPromptPilot, presence_score, sa_cls_dist  # noqa: E402
+from image_prompt import load_image_prompt  # noqa: E402
+from model import (AudioPromptPilot, OmniPromptPilot, _patch_sa_capture, _unpatch_sa_capture,  # noqa: E402
+                   presence_score, sa_cls_dist)
 from train_ap import APCache, APDataset  # noqa: E402
 from train_vp import DEVICE, VPCache, VPDataset, build_model, patch_masks  # noqa: E402
 
@@ -119,6 +124,32 @@ def omni_logits(args, base, vc, vds, ref_mode, ti0, j_clip, images, n_clips):
     return list(zip(lv.float().cpu().numpy(), la.float().cpu().numpy()))
 
 
+def omni_maps(args, vc, ref_mode, ti0, j_clip, images, n_clips, name):
+    """1 つにまとめた MiniPilot-Omni の (text, visual, audio) の attention map とロジットを画像ごとに返す。
+    attention は左端の列と同じく、最終ブロックで CLS が各パッチに向ける attention のヘッド平均 (プロンプトは GCA で入る)。"""
+    om = load_image_prompt(args.merged_ckpt, DEVICE)
+    ods = VPDataset(vc, fixed_ref=True, seed=0, ref_mode=ref_mode, ref_size=om.ref_size)
+    _, ref, box, _, _ = ods[ti0]
+    mm = json.load(open(os.path.join(args.ap_cache, "mel_meta.json")))
+    mel = np.memmap(os.path.join(args.ap_cache, "mel.dat"), dtype="float16", mode="r",
+                    shape=(n_clips, mm["max_frames"], mm["n_mels"]))[j_clip]
+    mel = torch.from_numpy(np.asarray(mel, dtype=np.float32))[None].to(DEVICE)
+    m = torch.tensor([int(np.load(os.path.join(args.ap_cache, "mel_len.npy"))[j_clip])], device=DEVICE)
+    imgs = torch.stack([ods[ti][0] for ti in images]).to(DEVICE)
+    b, trunk = len(images), om.base.vision_model.trunk
+    ref, box = ref[None].to(DEVICE).expand(b, -1, -1, -1), box[None].to(DEVICE).expand(b, -1)
+    out, lgs = [], []
+    for fn in (lambda: om.base.lin_seg_head(om.base(imgs, [name] * b)[:, trunk.num_prefix_tokens:]).squeeze(-1),
+               lambda: om(imgs, ref, box),
+               lambda: om.forward_audio(imgs, mel.expand(b, -1, -1), m.expand(b))):
+        att = trunk.blocks[-1].attn
+        _patch_sa_capture(att)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            lgs.append(fn().float().cpu().numpy())
+        out.append(sa_cls_dist(_unpatch_sa_capture(att), trunk.num_prefix_tokens).float().cpu().numpy())
+    return list(zip(*out)), list(zip(*lgs))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--vp-ckpt", default="./result/ckpts_vp_mix_crop112_presence/best_model.pth")
@@ -133,12 +164,20 @@ def main():
     p.add_argument("--category", default="airplane", help="プロンプトのカテゴリ (4 枚すべてに使う)")
     p.add_argument("--images", default="2943,2395,9538,3484",
                    help="2×2 に並べる画像 (vp_cache_coco/val の target 番号、カンマ区切り 4 つ)")
+    p.add_argument("--prompt", type=int, default=None,
+                   help="プロンプトの組の番号 (実行すると表示される)。指定すると選び直さないので速い")
+    p.add_argument("--map", default="heatmap", choices=["heatmap", "attention"],
+                   help="attention = MiniPilot-Omni の最終ブロックの CLS → パッチの attention (画像ごとに最大値で正規化)。"
+                        "heatmap = 出力のヒートマップ (色は --scale)")
+    p.add_argument("--merged-ckpt", default="./result/ckpts_minipilot_omni/best_model.pth",
+                   help="MiniPilot-Omni (tools/merge_omni.py)。\"\" なら --omni-ckpt / --omni-audio-ckpt の別々の重み (heatmap だけ)")
     p.add_argument("--scale", default="presence", choices=["logit", "presence"],
                    help="プロンプトの 3 列の色。logit = ロジットそのもの (0 以下は色なし)。presence = (z - 画像の中央値)+ "
                         "× σ(s) (s = presence スコア)。presence を学習したモデルは写っている画像でロジット全体が底上げされ、"
                         "logit では背景まで色が付くので、底上げ分を引いて形を見せ、強さは写っている確率で決める")
     p.add_argument("--out", default="./assets/heatmap_examples.png")
     args = p.parse_args()
+    assert args.merged_ckpt or args.map == "heatmap", "--map attention には --merged-ckpt が必要"
     images = [int(x) for x in args.images.split(",")]
 
     D.set_image_cache(args.img_cache)
@@ -181,13 +220,15 @@ def main():
     best = None
     for r in np.flatnonzero((ads.cat == ac.names.index(name)) & (ads.src == src0)):
         ti = int(ads.idx[r])
+        bx = vc.boxes[vc.box_off[ti]:vc.box_off[ti + 1]]
+        if not 0.05 <= float(sum((b[2] - b[0]) * (b[3] - b[1]) for b in bx)) <= 0.5:
+            continue
+        if args.prompt is not None and int(r) != args.prompt:
+            continue
         _, ref, box, _, _ = vds[ti]
         _, tok, n, _, _ = ads[r]
         hs = run(ti, ref, box, tok, n)[1:]
         if not all(cent[ti][h.argmax()] for h in hs):
-            continue
-        bx = vc.boxes[vc.box_off[ti]:vc.box_off[ti + 1]]
-        if not 0.05 <= float(sum((b[2] - b[0]) * (b[3] - b[1]) for b in bx)) <= 0.5:
             continue
         s = min(float((h * over[ti]).sum()) for h in hs)
         if best is None or s > best[0]:
@@ -195,13 +236,15 @@ def main():
     _, ti0, r0, ref, box, tok, n = best
     j = vds.ref_index(ti0)
     clip = clips[int(ads.fixed_clip[r0])]
-    print(f"prompt: reference {j} (from target {ti0})  clip {clip['fname']}", flush=True)
+    print(f"prompt: reference {j} (from target {ti0})  clip {clip['fname']}  (--prompt {r0})", flush=True)
 
     heats, logits = [], []
     for ti in images:
         heats.append(run(ti, ref, box, tok, n))
         logits.append(run.logits)
-    if args.omni_ckpt:
+    if args.merged_ckpt:
+        attns, logits = omni_maps(args, vc, va.ref_mode, ti0, int(ads.fixed_clip[r0]), images, len(clips), name)
+    elif args.omni_ckpt:
         omni = omni_logits(args, base, vc, vds, va.ref_mode, ti0, int(ads.fixed_clip[r0]), images, len(clips))
         logits = [[lg[0], *o] for lg, o in zip(logits, omni)]
     # プロンプトの 3 列はロジット (または底上げを引いて σ(s) を掛けたもの) で色付けし、全パネル共通のスケールにする。
@@ -220,6 +263,11 @@ def main():
               + "/".join(f"{float(torch.sigmoid(presence_score(torch.from_numpy(z)[None], base.presence_topk))[0]):.2f}"
                          for z in lg), flush=True)
 
+    if args.map == "attention":
+        vmax = None
+        for h, a in zip(heats, attns):
+            h[1:] = a
+
     ref_img = Image.open(os.path.join(vds.crop_dir, str(j // 1000), f"{j}.jpg")).convert("RGB")
     wav = PA._load_wav(os.path.join(PA.FSD_ROOT, "FSD50K.eval_audio", clip["fname"] + ".wav"))
     spec = PA.MelEval(DEVICE)(torch.from_numpy(wav)[None].to(DEVICE))[0].cpu().numpy()
@@ -230,7 +278,7 @@ def main():
     fig = plt.figure(figsize=(4 * col_w + 0.5, fig_h))
     outer = GridSpec(2, 4, figure=fig, height_ratios=[PROMPT_H, 1 / ASPECT], left=0.004, right=0.996,
                      top=1 - 0.42 / fig_h, bottom=0.004, wspace=0.04, hspace=0.04)
-    titles = ["DINOv3 attention", "Text", "Visual prompt", "Audio prompt"]
+    titles = ["DINOv3 attention", "Text", "Visual", "Audio"]
     for c in range(4):
         top = fig.add_subplot(outer[0, c])
         top.axis("off")
@@ -258,7 +306,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     fig.savefig(args.out, dpi=130)
     plt.close(fig)
-    print(f"saved {args.out}  vmax={vmax:.3f}")
+    print(f"saved {args.out}  vmax={vmax}")
 
 
 if __name__ == "__main__":

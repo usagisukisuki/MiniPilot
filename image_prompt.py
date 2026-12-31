@@ -78,6 +78,13 @@ class OmniMatchPilot(OmniPromptPilot):
     def forward(self, images, ref, box):
         return self.heat(images, self.encode(ref, box))
 
+    forward_image = forward
+
+    def forward_audio(self, images, mel, mel_len):
+        """音声プロンプト (元の omni と同じ経路。見比べる処理は使わない)。重みは tools/merge_omni.py でまとめたもの。"""
+        emb, mask = self.embed_audio(mel, mel_len)
+        return OmniPromptPilot.heat(self, images, OmniPromptPilot.encode(self, emb, mask, "audio"), mask)
+
     @torch.no_grad()
     def teacher(self, ref):
         """蒸留のお手本 (学習中だけ): 見本を DINOv3 に通した最終層のパッチ特徴 (正規化)。"""
@@ -102,5 +109,7 @@ def load_image_prompt(ckpt: str, device="cuda"):
     m = OmniMatchPilot(load_tiny(ck["args"]["base_ckpt"])).to(device)
     r = m.load_state_dict(ck["state"], strict=False)
     assert not r.unexpected_keys and all(k.startswith("base.") for k in r.missing_keys), r
+    if "mel" in ck:                                                # 音声もまとめた重み (tools/merge_omni.py)
+        m.mel_mean, m.mel_std = ck["mel"]["mean"], ck["mel"]["std"]
     print(ckpt, "step", ck["step"])
     return m.eval()
